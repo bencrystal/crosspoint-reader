@@ -135,6 +135,11 @@ void HalGPIO::begin() {
   }
 #else
   _deviceType = DeviceType::X4;
+#if FREEINK_DEVICE_X4PRO
+  // X4 Pro panels also vary by batch (SSD1677 vs UC8179/UC8279); the probe is
+  // S3-safe and must run before the display driver is selected.
+  freeink::applyXteinkDisplayController();
+#endif
 #endif
   inputMgr.begin();
 }
