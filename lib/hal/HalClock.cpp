@@ -7,6 +7,23 @@
 
 HalClock halClock;  // Singleton instance
 
+namespace {
+bool isClockLeapYear(const uint16_t year) { return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0; }
+
+uint8_t clockDaysInMonth(const uint16_t year, const uint8_t month) {
+  static const uint8_t days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  if (month < 1 || month > 12) return 0;
+  if (month == 2 && isClockLeapYear(year)) return 29;
+  return days[month - 1];
+}
+
+bool isValidDate(const uint16_t year, const uint8_t month, const uint8_t day) {
+  if (year < 2000 || year > 2099) return false;
+  const uint8_t monthDays = clockDaysInMonth(year, month);
+  return monthDays > 0 && day >= 1 && day <= monthDays;
+}
+}  // namespace
+
 void HalClock::begin() {
   _available = _sdkRtc.begin();
   LOG_INF("CLK", _available ? "SDK RTC found" : "RTC not found");
@@ -32,8 +49,55 @@ bool HalClock::getTime(uint8_t& hour, uint8_t& minute) const {
   }
   _cachedHour = dt.hour;
   _cachedMinute = dt.minute;
+  _cachedYear = dt.year;
+  _cachedMonth = dt.month;
+  _cachedDay = dt.day;
   _lastPollMs = now;
   _hasCachedTime = true;
+  _hasCachedDate = isValidDate(_cachedYear, _cachedMonth, _cachedDay);
+  hour = _cachedHour;
+  minute = _cachedMinute;
+  return true;
+}
+
+bool HalClock::getDate(uint16_t& year, uint8_t& month, uint8_t& day, uint8_t& hour, uint8_t& minute) const {
+  if (!_available) return false;
+
+  const unsigned long now = millis();
+  if (_lastPollMs != 0 && (now - _lastPollMs) < CLOCK_POLL_MS && _hasCachedDate) {
+    year = _cachedYear;
+    month = _cachedMonth;
+    day = _cachedDay;
+    hour = _cachedHour;
+    minute = _cachedMinute;
+    return true;
+  }
+
+  Rtc::DateTime dt;
+  if (!_sdkRtc.now(dt)) {
+    if (!_hasCachedDate) return false;
+    _lastPollMs = now;
+    year = _cachedYear;
+    month = _cachedMonth;
+    day = _cachedDay;
+    hour = _cachedHour;
+    minute = _cachedMinute;
+    return true;
+  }
+
+  _cachedYear = dt.year;
+  _cachedMonth = dt.month;
+  _cachedDay = dt.day;
+  _cachedHour = dt.hour;
+  _cachedMinute = dt.minute;
+  _lastPollMs = now;
+  _hasCachedTime = true;
+  _hasCachedDate = isValidDate(_cachedYear, _cachedMonth, _cachedDay);
+  if (!_hasCachedDate) return false;
+
+  year = _cachedYear;
+  month = _cachedMonth;
+  day = _cachedDay;
   hour = _cachedHour;
   minute = _cachedMinute;
   return true;
@@ -97,7 +161,11 @@ bool HalClock::syncFromNTP() {
         _lastPollMs = 0;
         _cachedHour = dt.hour;
         _cachedMinute = dt.minute;
+        _cachedYear = dt.year;
+        _cachedMonth = dt.month;
+        _cachedDay = dt.day;
         _hasCachedTime = true;
+        _hasCachedDate = isValidDate(_cachedYear, _cachedMonth, _cachedDay);
         LOG_INF("CLK", "RTC set to %04u-%02u-%02u %02u:%02u:%02u UTC", dt.year, dt.month, dt.day, dt.hour, dt.minute,
                 dt.second);
         return true;

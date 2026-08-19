@@ -9,8 +9,10 @@
 #include <optional>
 #include <vector>
 
+#include "BookReadingStats.h"
 #include "BookmarkEntry.h"
 #include "EpubReaderMenuActivity.h"
+#include "GlobalReadingStats.h"
 #include "ProgressMapper.h"
 #include "ReaderActivity.h"
 
@@ -49,6 +51,13 @@ class EpubReaderActivity final : public ReaderActivity {
   bool recentsEntryRemoved = false;
   unsigned long bookmarkMessageTime = 0UL;
   bool pendingReadFolderMove = false;
+
+  // Reading stats: per-book and global counters plus the current session state.
+  BookReadingStats stats;
+  GlobalReadingStats globalStats;
+  uint32_t sessionReadingSeconds = 0;
+  bool hasSessionStartLocalDateTime = false;
+  ReadingStatsDateTime sessionStartLocalDateTime;
 
   // Footnote support
   std::vector<FootnoteEntry> currentPageFootnotes;
@@ -96,6 +105,12 @@ class EpubReaderActivity final : public ReaderActivity {
   void addBookmark();
   void updateBookmarkFlag();
 
+  bool doPageTurn(bool isForward);
+  uint32_t boundedPageDwellSeconds() const;
+  void commitReadingSession();
+  void applyBookStatsEditsFromDisk();
+  void openBookStatsScreen();
+
   void navigateToHref(const std::string& href, bool savePosition = false);
   void restoreSavedPosition();
 
@@ -118,6 +133,7 @@ class EpubReaderActivity final : public ReaderActivity {
   ~EpubReaderActivity() override;
 
   void loop() override;
+  void onExit() override;
 
   bool pageTurn(bool isForward) override;
   bool skipPages(int amount) override;

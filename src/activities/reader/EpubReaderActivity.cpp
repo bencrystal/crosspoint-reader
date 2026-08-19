@@ -17,6 +17,7 @@
 #include <limits>
 
 #include "../../util/BookmarkFile.h"
+#include "BookStatsActivity.h"
 #include "BookmarkEntry.h"
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
@@ -43,6 +44,11 @@
 
 namespace {
 constexpr int PAGE_TURN_RATES[] = {1, 1, 3, 6, 12};
+
+// Page dwell bounds for reading stats: shorter dwells are skimming, longer
+// dwells mean the reader was idle on the page.
+constexpr uint32_t MIN_STATS_PAGE_DWELL_SECONDS = 2;
+constexpr uint32_t MAX_STATS_PAGE_DWELL_SECONDS = 300;
 constexpr size_t initialBookmarkCacheCapacity = 16;
 constexpr float bookmarkProgressEpsilon = 0.0001f;
 
@@ -158,6 +164,84 @@ EpubReaderActivity::~EpubReaderActivity() {
   }
 }
 
+// Folds the current session into the persisted stats. Short sessions only
+// count toward reading time; a 2+ minute session sets the start date once.
+void EpubReaderActivity::commitReadingSession() {
+  if (!epub) return;
+
+  const uint32_t tailSeconds = boundedPageDwellSeconds();
+  sessionReadingSeconds =
+      sessionReadingSeconds > UINT32_MAX - tailSeconds ? UINT32_MAX : sessionReadingSeconds + tailSeconds;
+  const uint32_t elapsedSecs = sessionReadingSeconds;
+
+  if (elapsedSecs >= 60) {
+    stats.sessionCount++;
+    globalStats.totalSessions++;
+  }
+  if (elapsedSecs >= 10) {
+    stats.totalReadingSeconds += elapsedSecs;
+    globalStats.totalReadingSeconds += elapsedSecs;
+    if (hasSessionStartLocalDateTime) {
+      stats.recordReadingSpan(sessionStartLocalDateTime, elapsedSecs);
+      globalStats.recordReadingSpan(sessionStartLocalDateTime, elapsedSecs);
+    }
+    if (elapsedSecs >= 120 && !stats.startDateManual && !stats.startDate.isValid() && hasSessionStartLocalDateTime) {
+      stats.startDate = sessionStartLocalDateTime.date;
+    }
+    stats.save(epub->getCachePath());
+  }
+  globalStats.save();
+  sessionReadingSeconds = 0;
+}
+
+void EpubReaderActivity::onExit() {
+  commitReadingSession();
+  ReaderActivity::onExit();
+}
+
+// The stats screen can edit dates/completion; pull those fields back from disk
+// so this activity's in-memory copy does not overwrite them on exit.
+void EpubReaderActivity::applyBookStatsEditsFromDisk() {
+  if (epub) {
+    const BookReadingStats diskStats = BookReadingStats::load(epub->getCachePath());
+    stats.isCompleted = diskStats.isCompleted;
+    stats.startDateManual = diskStats.startDateManual;
+    stats.finishedDateManual = diskStats.finishedDateManual;
+    stats.startDate = diskStats.startDate;
+    stats.finishedDate = diskStats.finishedDate;
+  }
+  globalStats.completedBooks = GlobalReadingStats::load().completedBooks;
+}
+
+void EpubReaderActivity::openBookStatsScreen() {
+  // Include elapsed time from the current session in the display stats.
+  BookReadingStats displayStats = stats;
+  const uint32_t previewSeconds = sessionReadingSeconds + boundedPageDwellSeconds();
+  displayStats.totalReadingSeconds = displayStats.totalReadingSeconds > UINT32_MAX - previewSeconds
+                                         ? UINT32_MAX
+                                         : displayStats.totalReadingSeconds + previewSeconds;
+
+  float progressPercent = -1.0f;
+  const int totalPages = section ? section->estimatedTotalPages() : 0;
+  if (section && totalPages > 0 && epub->getBookSize() > 0) {
+    const float chapterProgress = static_cast<float>(section->currentPage) / static_cast<float>(totalPages);
+    progressPercent = epub->calculateProgress(currentSpineIndex, chapterProgress) * 100.0f;
+  }
+
+  const bool hasSyncedStats = GlobalReadingStats::hasSyncedStats();
+  if (hasSyncedStats) {
+    startActivityForResult(std::make_unique<BookStatsActivity>(
+                               renderer, mappedInput, epub->getTitle(), epub->getCachePath(), displayStats,
+                               progressPercent, false, 0, globalStats, GlobalReadingStats::loadAggregated(globalStats)),
+                           [this](const ActivityResult&) { applyBookStatsEditsFromDisk(); });
+  } else {
+    startActivityForResult(
+        std::make_unique<BookStatsActivity>(renderer, mappedInput, epub->getTitle(), epub->getCachePath(), displayStats,
+                                            progressPercent, false, 0, globalStats),
+        [this](const ActivityResult&) { applyBookStatsEditsFromDisk(); });
+  }
+}
+
 bool EpubReaderActivity::loadBook() {
   auto loadedEpub = makeUniqueNoThrow<Epub>(bookPath, "/.crosspoint");
   if (!loadedEpub) {
@@ -223,6 +307,12 @@ bool EpubReaderActivity::loadBook() {
   }
 
   loadCachedBookmarks();
+
+  // Load reading stats and snapshot the session start for date bucketing.
+  stats = BookReadingStats::load(epub->getCachePath());
+  globalStats = GlobalReadingStats::load();
+  sessionReadingSeconds = 0;
+  hasSessionStartLocalDateTime = getCurrentLocalReadingStatsDateTime(sessionStartLocalDateTime);
   return true;
 }
 
@@ -808,6 +898,10 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
       addBookmark();
       break;
     }
+    case EpubReaderMenuActivity::MenuAction::READING_STATS: {
+      openBookStatsScreen();
+      break;
+    }
   }
 }
 
@@ -898,7 +992,32 @@ void EpubReaderActivity::toggleAutoPageTurn(const uint8_t selectedPageTurnOption
   }
 }
 
+// Returns dwell seconds on the current page, or 0 when the dwell falls
+// outside the sane reading bounds.
+uint32_t EpubReaderActivity::boundedPageDwellSeconds() const {
+  if (lastPageTurnTime == 0UL) return 0;
+  const uint32_t seconds = static_cast<uint32_t>((millis() - lastPageTurnTime) / 1000UL);
+  if (seconds < MIN_STATS_PAGE_DWELL_SECONDS || seconds > MAX_STATS_PAGE_DWELL_SECONDS) return 0;
+  return seconds;
+}
+
 bool EpubReaderActivity::pageTurn(bool isForwardTurn) {
+  const uint32_t dwellSeconds = boundedPageDwellSeconds();
+  const bool turned = doPageTurn(isForwardTurn);
+  if (turned && dwellSeconds > 0) {
+    sessionReadingSeconds =
+        sessionReadingSeconds > UINT32_MAX - dwellSeconds ? UINT32_MAX : sessionReadingSeconds + dwellSeconds;
+    // Auto page turns reflect the timer interval, not the user's pace.
+    if (isForwardTurn && !automaticPageTurnActive) {
+      stats.recordForwardPageRead(dwellSeconds);
+      stats.totalPagesTurned++;
+      globalStats.totalPagesTurned++;
+    }
+  }
+  return turned;
+}
+
+bool EpubReaderActivity::doPageTurn(bool isForwardTurn) {
   if (!section) return false;
   {
     RenderLock lock;
