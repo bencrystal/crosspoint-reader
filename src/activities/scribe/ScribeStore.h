@@ -1,17 +1,18 @@
 #pragma once
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
 struct ScribeTodo {
-  int64_t id;  // negative for local-only pending adds (no server id yet)
+  std::string id;  // server uuid; "~N" for local-only pending adds (no server id yet)
   std::string text;
   bool done;
-  int64_t bucketId;  // -1 = no bucket
+  std::string bucketId;  // empty = no bucket
 };
 
 struct ScribeBucket {
-  int64_t id;
+  std::string id;  // server uuid
   std::string name;
 };
 
@@ -24,7 +25,10 @@ struct ScribeBucket {
  */
 class ScribeStore {
  public:
-  // Reads /scribe.json. Returns false when missing or lacking url/token.
+  // SD-card config file; its presence also gates the timer-wake background sync.
+  static constexpr const char* CONFIG_PATH = "/scribe.json";
+
+  // Reads CONFIG_PATH. Returns false when missing or lacking url/token.
   bool loadConfig();
   bool hasConfig() const { return configLoaded; }
   int refreshMinutes() const { return refreshMins; }
@@ -36,20 +40,30 @@ class ScribeStore {
   // Flush queued ops only (cheap network pass after a toggle/add).
   bool flush();
 
-  void queueAdd(const std::string& text, int64_t bucketId);
-  void queueToggle(int64_t id, bool done);
-  bool hasPending() const { return !pending.empty(); }
+  void queueAdd(const std::string& text, const std::string& bucketId);
+  void queueToggle(const std::string& id, bool done);
+  static bool isLocalId(const std::string& id) { return !id.empty() && id[0] == '~'; }
+  bool hasPending() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return !pending.empty();
+  }
 
   const std::vector<ScribeTodo>& getTodos() const { return todos; }
   const std::vector<ScribeBucket>& getBuckets() const { return buckets; }
 
+  // sync()/flush() may run on a background task while the UI task queues ops
+  // and reads todos/buckets. Mutating methods lock internally; readers must
+  // hold this for the duration of any getTodos()/getBuckets() iteration.
+  // Recursive so a caller-held lock can nest over queueAdd/queueToggle.
+  std::recursive_mutex& dataMutex() const { return mutex_; }
+
  private:
   struct PendingOp {
     bool isAdd;
-    std::string text;  // add
-    int64_t bucketId;  // add; -1 = none
-    int64_t id;        // toggle
-    bool done;         // toggle
+    std::string text;      // add
+    std::string bucketId;  // add; empty = none
+    std::string id;        // toggle (server uuid)
+    bool done;             // toggle
   };
 
   std::string requestUrl() const;
@@ -67,6 +81,15 @@ class ScribeStore {
   std::vector<ScribeTodo> todos;
   std::vector<ScribeBucket> buckets;
   std::vector<PendingOp> pending;
+
+  mutable std::recursive_mutex mutex_;
+  // Monotonic counter for "~N" local ids so re-applying pending ops never
+  // reuses an id a visible row already holds.
+  int64_t localSeq = 0;
+  // Ops [0, flushInFlight) are being sent by a running flush(); queueToggle
+  // must not coalesce into them or the update would be silently dropped when
+  // the flushed prefix is erased.
+  size_t flushInFlight = 0;
 
   // RAM cap: each todo is ~50-150 bytes of heap; 100 keeps the whole list,
   // the HTTP body, and the filtered JSON document well under the 380KB budget.

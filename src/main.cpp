@@ -18,6 +18,7 @@
 #include <WiFi.h>
 #include <XteinkDetect.h>
 #include <builtinFonts/all.h>
+#include <esp_sleep.h>
 #if FREEINK_CAP_TOUCH
 #include <esp_sntp.h>
 #endif
@@ -31,8 +32,11 @@
 #include "OpdsServerStore.h"
 #include "RecentBooksStore.h"
 #include "SdCardFontSystem.h"
+#include "WifiCredentialStore.h"
 #include "activities/Activity.h"
 #include "activities/ActivityManager.h"
+#include "activities/reader/StatsBackup.h"
+#include "activities/scribe/ScribeStore.h"
 #include "activities/settings/SdFirmwareUpdateActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
@@ -152,6 +156,53 @@ enum class BootResume : uint8_t {
 // device back up against the user's sleep gesture. Never cleared:
 // startDeepSleep() does not return, so a set latch only ends at the wakeup reset.
 static bool deepSleepInProgress = false;
+
+// Scribe background sync: while asleep, wake headlessly every 6 hours to flush
+// pending ops and refetch the list, then sleep again. Armed only when the
+// Scribe config exists so non-Scribe devices never take the battery hit.
+static constexpr uint64_t SCRIBE_TIMER_WAKE_US = 6ULL * 60 * 60 * 1000000ULL;
+static constexpr unsigned long SCRIBE_HEADLESS_WIFI_TIMEOUT_MS = 30000;
+
+static void armScribeTimerWakeup() {
+  if (Storage.exists(ScribeStore::CONFIG_PATH)) {
+    esp_sleep_enable_timer_wakeup(SCRIBE_TIMER_WAKE_US);
+  }
+}
+
+// Runs on a timer wake before any display init: the e-ink panel keeps its
+// retained frame, so the sync is invisible. Never returns.
+static void runHeadlessScribeSyncAndSleep() {
+  deepSleepInProgress = true;  // WiFi teardown paths must not silentRestart mid-sleep
+  ScribeStore store;
+  if (store.loadConfig()) {
+    store.loadCache();  // loads the pending-op queue so flush() can replay it
+    WIFI_STORE.loadFromFile();
+    const std::string ssid = WIFI_STORE.getLastConnectedSsid();
+    const auto cred = ssid.empty() ? std::nullopt : WIFI_STORE.findCredential(ssid);
+    if (cred) {
+      WiFi.persistent(false);
+      WiFi.mode(WIFI_STA);
+      if (!cred->password.empty()) {
+        WiFi.begin(cred->ssid.c_str(), cred->password.c_str());
+      } else {
+        WiFi.begin(cred->ssid.c_str());
+      }
+      const unsigned long start = millis();
+      while (WiFi.status() != WL_CONNECTED && millis() - start < SCRIBE_HEADLESS_WIFI_TIMEOUT_MS) {
+        delay(100);
+      }
+      if (WiFi.status() == WL_CONNECTED) {
+        LOG_INF("SCRB", "Headless sync: %s", store.sync() ? "ok" : "failed");
+      } else {
+        LOG_ERR("SCRB", "Headless sync: WiFi connect timeout");
+      }
+      WiFi.disconnect(true);
+      WiFi.mode(WIFI_OFF);
+    }
+  }
+  armScribeTimerWakeup();
+  powerManager.startDeepSleep(gpio);
+}
 
 #if FREEINK_CAP_TOUCH
 static bool finishWifiSessionWithoutRestart() {
@@ -281,10 +332,18 @@ void enterDeepSleep(bool fromTimeout = false) {
     WiFi.mode(WIFI_OFF);
   }
 
+  // Daily reading-stats safety copy: with a valid clock the filename is dated,
+  // so repeated sleeps in one day overwrite the same file (one small SD write).
+  // Skipped until stats exist so a fresh device never logs a backup error.
+  if (Storage.exists("/.crosspoint/global_stats.bin") && !backupGlobalStats(false)) {
+    LOG_ERR("MAIN", "Automatic reading-stats backup failed before deep sleep");
+  }
+
   halTiltSensor.deepSleep();
   display.deepSleep();
   LOG_DBG("MAIN", "Entering deep sleep");
 
+  armScribeTimerWakeup();
   powerManager.startDeepSleep(gpio);
 }
 
@@ -410,10 +469,17 @@ void setup() {
   LOG_INF("MAIN", "Device: %s", BoardConfig::ACTIVE.name);
 #endif
 
+  // A timer wake exists only for the Scribe background sync; the user is
+  // asleep, so never bring up the display on this path.
+  const bool isScribeTimerWake = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER;
+
   // SD Card Initialization
   // We need 6 open files concurrently when parsing a new chapter
   if (!Storage.begin()) {
     LOG_ERR("MAIN", "SD card initialization failed");
+    if (isScribeTimerWake) {
+      powerManager.startDeepSleep(gpio);  // no SD, no sync; stay asleep
+    }
     gpio.pollUsbState();  // settle the USB verdict before the error paint (see above)
     setupDisplayAndFonts(isSilentReboot);
     activityManager.goToFullScreenMessage("SD card error", EpdFontFamily::BOLD);
@@ -421,6 +487,10 @@ void setup() {
   }
 
   HalSystem::checkPanic();
+
+  if (isScribeTimerWake) {
+    runHeadlessScribeSyncAndSleep();  // never returns
+  }
 
   SETTINGS.loadFromFile();
   APP_STATE.loadFromFile();
@@ -442,6 +512,7 @@ void setup() {
       LOG_DBG("MAIN", "Verifying power button press duration");
       if (!gpio.verifyPowerButtonWakeup(SETTINGS.getPowerButtonDuration(),
                                         SETTINGS.shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::SLEEP)) {
+        armScribeTimerWakeup();
         powerManager.startDeepSleep(gpio);
       }
       wakePowerReleasePending = true;
@@ -454,6 +525,7 @@ void setup() {
       // Sleeping here would strand the device in a USB-replug boot loop.
       break;
 #else
+      armScribeTimerWakeup();
       powerManager.startDeepSleep(gpio);
       break;
 #endif
@@ -519,8 +591,8 @@ void setup() {
       break;
   }
 
-  // Output polarity is resolved per render by ActivityManager (night mode
-  // inverts only the reading surfaces), so nothing to restore here.
+  // Output polarity is resolved per render by ActivityManager, so nothing to
+  // restore here.
 
   if (recoveryFirmwareMode) {
     // Skip normal home/reader routing: jump straight into the SD firmware picker.

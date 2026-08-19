@@ -9,7 +9,6 @@
 #include <cstring>
 
 namespace {
-constexpr const char* CONFIG_PATH = "/scribe.json";
 constexpr const char* CACHE_PATH = "/.crosspoint/scribe-cache.json";
 constexpr const char* PENDING_PATH = "/.crosspoint/scribe-pending.json";
 constexpr int HTTP_TIMEOUT_MS = 15000;
@@ -26,10 +25,11 @@ void parseListInto(JsonVariantConst doc, std::vector<ScribeTodo>& todos, std::ve
   for (JsonObjectConst obj : todoArr) {
     if (todos.size() >= maxTodos) break;
     ScribeTodo todo;
-    todo.id = obj["id"] | static_cast<int64_t>(0);
+    todo.id = obj["id"] | "";
     todo.text = obj["text"] | "";
     todo.done = obj["done"] | false;
-    todo.bucketId = obj["bucket_id"] | static_cast<int64_t>(-1);
+    todo.bucketId = obj["bucket_id"] | "";
+    if (todo.id.empty()) continue;  // ids are server uuids; never numeric
     todos.push_back(std::move(todo));
   }
 
@@ -37,8 +37,9 @@ void parseListInto(JsonVariantConst doc, std::vector<ScribeTodo>& todos, std::ve
   buckets.reserve(bucketArr.size());
   for (JsonObjectConst obj : bucketArr) {
     ScribeBucket bucket;
-    bucket.id = obj["id"] | static_cast<int64_t>(0);
+    bucket.id = obj["id"] | "";
     bucket.name = obj["name"] | "";
+    if (bucket.id.empty()) continue;
     buckets.push_back(std::move(bucket));
   }
 }
@@ -55,7 +56,7 @@ void setupClient(freeink::SecureHttpClient& http) {
 bool ScribeStore::loadConfig() {
   configLoaded = false;
   JsonDocument doc;
-  if (!PersistableStoreBase::readDocFromFile(CONFIG_PATH, doc)) {
+  if (!PersistableStoreBase::readDocFromFile(ScribeStore::CONFIG_PATH, doc)) {
     return false;
   }
   const char* url = doc["url"] | "";
@@ -75,6 +76,7 @@ bool ScribeStore::loadConfig() {
 std::string ScribeStore::requestUrl() const { return apiUrl + "?token=" + token; }
 
 void ScribeStore::loadCache() {
+  std::lock_guard<std::recursive_mutex> lock(mutex_);
   JsonDocument doc;
   if (PersistableStoreBase::readDocFromFile(CACHE_PATH, doc)) {
     parseListInto(doc.as<JsonVariantConst>(), todos, buckets, MAX_TODOS);
@@ -95,12 +97,24 @@ bool ScribeStore::sync() {
 
 bool ScribeStore::flush() {
   if (!configLoaded) return false;
-  if (pending.empty()) return true;
+
+  // Snapshot the queue so the network round trips run unlocked; ops queued
+  // while requests are in flight append after the snapshot and survive the
+  // erase below.
+  std::vector<PendingOp> snapshot;
+  {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (pending.empty()) return true;
+    snapshot = pending;
+    flushInFlight = snapshot.size();
+  }
 
   freeink::SecureHttpClient http;
   setupClient(http);
   if (!http.begin(requestUrl())) {
     LOG_ERR("SCRB", "Bad Scribe URL");
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    flushInFlight = 0;
     return false;
   }
   // begin() cleared the header list; this one applies to every request on the
@@ -108,14 +122,14 @@ bool ScribeStore::flush() {
   http.addHeader("Content-Type", "application/json");
 
   size_t sent = 0;
-  for (const auto& op : pending) {
+  for (const auto& op : snapshot) {
     // serializeJson lives in this TU only; payloads are user text so a
     // fixed-shape snprintf would need manual JSON escaping.
     JsonDocument doc;
     const char* method;
     if (op.isAdd) {
       doc["text"] = op.text;
-      if (op.bucketId >= 0) doc["bucket_id"] = op.bucketId;
+      if (!op.bucketId.empty()) doc["bucket_id"] = op.bucketId;
       method = "POST";
     } else {
       doc["id"] = op.id;
@@ -134,6 +148,8 @@ bool ScribeStore::flush() {
     ++sent;
   }
 
+  std::lock_guard<std::recursive_mutex> lock(mutex_);
+  flushInFlight = 0;
   if (sent > 0) {
     pending.erase(pending.begin(), pending.begin() + static_cast<ptrdiff_t>(sent));
     savePending();
@@ -173,7 +189,15 @@ bool ScribeStore::fetchTodos() {
     return false;
   }
 
-  parseListInto(doc.as<JsonVariantConst>(), todos, buckets, MAX_TODOS);
+  // Parse into locals so the lock is only held for the commit, not the
+  // network wait or JSON work.
+  std::vector<ScribeTodo> newTodos;
+  std::vector<ScribeBucket> newBuckets;
+  parseListInto(doc.as<JsonVariantConst>(), newTodos, newBuckets, MAX_TODOS);
+
+  std::lock_guard<std::recursive_mutex> lock(mutex_);
+  todos = std::move(newTodos);
+  buckets = std::move(newBuckets);
   saveCache();
   // Any ops that failed to flush stay visible optimistically.
   applyPendingToTodos();
@@ -181,26 +205,27 @@ bool ScribeStore::fetchTodos() {
   return true;
 }
 
-void ScribeStore::queueAdd(const std::string& text, const int64_t bucketId) {
+void ScribeStore::queueAdd(const std::string& text, const std::string& bucketId) {
+  std::lock_guard<std::recursive_mutex> lock(mutex_);
   PendingOp op;
   op.isAdd = true;
   op.text = text;
   op.bucketId = bucketId;
-  op.id = 0;
   op.done = false;
   pending.push_back(std::move(op));
   savePending();
 
-  // Optimistic insert; negative id marks it as local-only until the next sync.
+  // Optimistic insert; "~N" id marks it as local-only until the next sync.
   ScribeTodo todo;
-  todo.id = -static_cast<int64_t>(pending.size());
+  todo.id = "~" + std::to_string(++localSeq);
   todo.text = text;
   todo.done = false;
   todo.bucketId = bucketId;
   todos.insert(todos.begin(), std::move(todo));
 }
 
-void ScribeStore::queueToggle(const int64_t id, const bool done) {
+void ScribeStore::queueToggle(const std::string& id, const bool done) {
+  std::lock_guard<std::recursive_mutex> lock(mutex_);
   for (auto& todo : todos) {
     if (todo.id == id) {
       todo.done = done;
@@ -209,10 +234,12 @@ void ScribeStore::queueToggle(const int64_t id, const bool done) {
   }
   // A local-only add has no server id yet; its toggle stays in-memory and is
   // lost if the add flushes later. Acceptable for the rare offline case.
-  if (id < 0) return;
+  if (isLocalId(id)) return;
 
-  // Coalesce repeated toggles of the same todo into the latest state.
-  for (auto& op : pending) {
+  // Coalesce repeated toggles of the same todo into the latest state, but
+  // never into an op a running flush() has already snapshotted.
+  for (size_t i = flushInFlight; i < pending.size(); ++i) {
+    auto& op = pending[i];
     if (!op.isAdd && op.id == id) {
       op.done = done;
       savePending();
@@ -224,7 +251,6 @@ void ScribeStore::queueToggle(const int64_t id, const bool done) {
   op.isAdd = false;
   op.id = id;
   op.done = done;
-  op.bucketId = -1;
   pending.push_back(std::move(op));
   savePending();
 }
@@ -233,12 +259,12 @@ void ScribeStore::saveCache() const {
   JsonDocument doc;
   JsonArray todoArr = doc["todos"].to<JsonArray>();
   for (const auto& todo : todos) {
-    if (todo.id < 0) continue;  // local-only adds live in the pending file
+    if (isLocalId(todo.id)) continue;  // local-only adds live in the pending file
     JsonObject obj = todoArr.add<JsonObject>();
     obj["id"] = todo.id;
     obj["text"] = todo.text;
     obj["done"] = todo.done;
-    if (todo.bucketId >= 0) obj["bucket_id"] = todo.bucketId;
+    if (!todo.bucketId.empty()) obj["bucket_id"] = todo.bucketId;
   }
   JsonArray bucketArr = doc["buckets"].to<JsonArray>();
   for (const auto& bucket : buckets) {
@@ -257,7 +283,7 @@ void ScribeStore::savePending() const {
     if (op.isAdd) {
       obj["op"] = "add";
       obj["text"] = op.text;
-      if (op.bucketId >= 0) obj["bucket_id"] = op.bucketId;
+      if (!op.bucketId.empty()) obj["bucket_id"] = op.bucketId;
     } else {
       obj["op"] = "toggle";
       obj["id"] = op.id;
@@ -281,13 +307,14 @@ void ScribeStore::loadPending() {
     op.isAdd = strcmp(type, "add") == 0;
     if (op.isAdd) {
       op.text = obj["text"] | "";
-      op.bucketId = obj["bucket_id"] | static_cast<int64_t>(-1);
-      op.id = 0;
+      op.bucketId = obj["bucket_id"] | "";
       op.done = false;
     } else if (strcmp(type, "toggle") == 0) {
-      op.id = obj["id"] | static_cast<int64_t>(0);
+      op.id = obj["id"] | "";
       op.done = obj["done"] | false;
-      op.bucketId = -1;
+      // Toggles from a pre-uuid pending file carry no usable id; drop them so
+      // they cannot 400 forever and block the queue.
+      if (op.id.empty()) continue;
     } else {
       continue;
     }
@@ -297,11 +324,10 @@ void ScribeStore::loadPending() {
 }
 
 void ScribeStore::applyPendingToTodos() {
-  int64_t localId = -1;
   for (const auto& op : pending) {
     if (op.isAdd) {
       ScribeTodo todo;
-      todo.id = localId--;
+      todo.id = "~" + std::to_string(++localSeq);
       todo.text = op.text;
       todo.done = false;
       todo.bucketId = op.bucketId;
