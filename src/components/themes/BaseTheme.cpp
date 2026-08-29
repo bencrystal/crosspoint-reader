@@ -823,6 +823,80 @@ void BaseTheme::drawButtonMenu(GfxRenderer& renderer, Rect rect, int buttonCount
   }
 }
 
+BaseTheme::AppGridLayout BaseTheme::appGridLayout(const GfxRenderer& renderer, Rect rect, int gridCount,
+                                                  int bottomCount) const {
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  AppGridLayout layout{};
+  layout.gap = metrics.homeGridTileGap;
+  layout.bottomRowH = metrics.homeGridBottomRowHeight;
+  layout.rows = (gridCount + 1) / 2;
+  const int sidePadding = metrics.contentSidePadding;
+  layout.tileW = (rect.width - sidePadding * 2 - layout.gap) / 2;
+  layout.colX[0] = rect.x + sidePadding;
+  layout.colX[1] = rect.x + sidePadding + layout.tileW + layout.gap;
+  const int gridBandH = rect.height - layout.bottomRowH - layout.gap;
+  layout.tileH = layout.rows > 0 ? (gridBandH - (layout.rows - 1) * layout.gap) / layout.rows : 0;
+  layout.bottomTop = rect.y + rect.height - layout.bottomRowH;
+  layout.bottomItemW =
+      bottomCount > 0 ? (rect.width - sidePadding * 2 - (bottomCount - 1) * layout.gap) / bottomCount : 0;
+  (void)renderer;
+  return layout;
+}
+
+void BaseTheme::drawAppGrid(GfxRenderer& renderer, Rect rect, const std::vector<AppGridCell>& grid,
+                            const std::vector<AppGridCell>& bottom, int selectedIndex) const {
+  const AppGridLayout layout =
+      appGridLayout(renderer, rect, static_cast<int>(grid.size()), static_cast<int>(bottom.size()));
+
+  // Draws one tile: BMP art (with double border when selected) or the
+  // drawButtonMenu look (filled + inverted label when selected).
+  const auto drawTile = [&](const AppGridCell& cell, int x, int y, int w, int h, bool selected, int fontId) {
+    bool artDrawn = false;
+    if (cell.bmpPath != nullptr) {
+      HalFile file;
+      if (Storage.openFileForRead("THEME", cell.bmpPath, file)) {
+        Bitmap bitmap(file);
+        if (bitmap.parseHeaders() == BmpReaderError::Ok) {
+          renderer.drawBitmap(bitmap, x + 2, y + 2, w - 4, h - 4);
+          renderer.drawRect(x, y, w, h);
+          if (selected) {
+            renderer.drawRect(x + 1, y + 1, w - 2, h - 2);
+            renderer.drawRect(x + 2, y + 2, w - 4, h - 4);
+          }
+          artDrawn = true;
+        }
+      }
+    }
+
+    if (!artDrawn) {
+      if (selected) {
+        renderer.fillRect(x, y, w, h);
+      } else {
+        renderer.drawRect(x, y, w, h);
+      }
+      const char* label = cell.label;
+      const int textWidth = renderer.getTextWidth(fontId, label);
+      const int textX = x + (w - textWidth) / 2;
+      const int textY = y + (h - renderer.getLineHeight(fontId)) / 2;
+      renderer.drawText(fontId, textX, textY, label, !selected);
+    }
+  };
+
+  for (size_t i = 0; i < grid.size(); ++i) {
+    const int row = static_cast<int>(i) / 2;
+    const int col = static_cast<int>(i) % 2;
+    const int x = layout.colX[col];
+    const int y = rect.y + row * (layout.tileH + layout.gap);
+    drawTile(grid[i], x, y, layout.tileW, layout.tileH, selectedIndex == static_cast<int>(i), UI_12_FONT_ID);
+  }
+
+  for (size_t i = 0; i < bottom.size(); ++i) {
+    const int x = layout.colX[0] + static_cast<int>(i) * (layout.bottomItemW + layout.gap);
+    drawTile(bottom[i], x, layout.bottomTop, layout.bottomItemW, layout.bottomRowH,
+             selectedIndex == static_cast<int>(grid.size() + i), UI_10_FONT_ID);
+  }
+}
+
 Rect BaseTheme::drawPopup(const GfxRenderer& renderer, const char* message) const {
   const auto& metrics = UITheme::getInstance().getMetrics();
   const int marginX = metrics.popupMarginX;

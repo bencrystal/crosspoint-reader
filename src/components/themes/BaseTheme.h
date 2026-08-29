@@ -77,6 +77,10 @@ struct ThemeMetrics {
   int homeRecentBooksCount;
   bool homeContinueReadingInMenu;
   int homeMenuTopOffset;
+  // Home app-tile grid (2 columns + a secondary bottom row). NSDMI defaults so
+  // the per-theme metric tables need no entries.
+  int homeGridTileGap = 10;
+  int homeGridBottomRowHeight = 44;
 
   int buttonHintsHeight;
   int sideButtonHintsWidth;
@@ -252,6 +256,29 @@ class BaseTheme {
   virtual void drawButtonMenu(GfxRenderer& renderer, Rect rect, int buttonCount, int selectedIndex,
                               const std::function<std::string(int index)>& buttonLabel,
                               const std::function<UIIcon(int index)>& rowIcon) const;
+  // Home app-tile grid: 2-column tiles filling rect above a smaller bottom
+  // row. bmpPath (nullable) draws tile art from an SD BMP with text fallback.
+  struct AppGridCell {
+    const char* label;
+    UIIcon icon;
+    const char* bmpPath;
+  };
+  // Geometry shared with HomeActivity's touch mapping so hit bands always
+  // match the visuals.
+  struct AppGridLayout {
+    int tileW;
+    int tileH;
+    int gap;
+    int rows;
+    int colX[2];
+    int bottomTop;
+    int bottomRowH;
+    int bottomItemW;
+  };
+  AppGridLayout appGridLayout(const GfxRenderer& renderer, Rect rect, int gridCount, int bottomCount) const;
+  // selectedIndex: [0, gridCount) grid row-major, then bottom row; -1 = none.
+  virtual void drawAppGrid(GfxRenderer& renderer, Rect rect, const std::vector<AppGridCell>& grid,
+                           const std::vector<AppGridCell>& bottom, int selectedIndex) const;
   virtual Rect drawPopup(const GfxRenderer& renderer, const char* message) const;
   virtual void drawOptionPopup(const GfxRenderer& renderer, const char* title, const std::vector<std::string>& options,
                                int selectedIndex) const;

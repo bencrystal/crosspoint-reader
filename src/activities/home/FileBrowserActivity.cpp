@@ -15,6 +15,7 @@
 #include "components/UiAppHelpers.h"
 #include "fontIds.h"
 #include "util/BookCacheUtils.h"
+#include "util/BookMoveUtils.h"
 
 namespace fui = freeink::ui;
 
@@ -103,6 +104,7 @@ void FileBrowserActivity::rebuildRowItems() {
 
 void FileBrowserActivity::onEnter() {
   UiListActivity::onEnter();
+  app.on(ACTION_FILE_OPT, &FileBrowserActivity::fileActionTrampoline, this);
 
   fileNameBuffer = makeUniqueNoThrow<char[]>(NAME_BUFFER_SIZE);
   if (!fileNameBuffer) {
@@ -255,41 +257,8 @@ void FileBrowserActivity::activateSelected(const bool forceDelete) {
   }
 
   if (mode == Mode::Books && (forceDelete || mappedInput.getHeldTime() >= GO_HOME_MS)) {
-    // --- LONG PRESS ACTION: DELETE FILE OR DIRECTORY ---
-    std::string cleanBasePath = basepath;
-    if (cleanBasePath.back() != '/') cleanBasePath += "/";
-    const std::string fullPath = cleanBasePath + entry;
-
-    auto handler = [this, fullPath](const ActivityResult& res) {
-      if (!res.isCancelled) {
-        LOG_DBG("FileBrowser", "Attempting to delete: %s", fullPath.c_str());
-        if (removeDirFile(fullPath)) {
-          LOG_DBG("FileBrowser", "Deleted successfully");
-          {
-            // buildScreen() reads the row caches on the render task; see loop().
-            RenderLock lock(*this);
-            loadFiles();
-            if (files.empty()) {
-              nav.selected = 0;
-            } else if (nav.selected >= listCount()) {
-              // Move selection to the new "last" item
-              nav.selected = listCount() - 1;
-            }
-            nav.follow(listCount());
-          }
-
-          requestUpdate(true);
-        } else {
-          LOG_ERR("FileBrowser", "Failed to delete: %s", fullPath.c_str());
-        }
-      } else {
-        LOG_DBG("FileBrowser", "Delete cancelled by user");
-      }
-    };
-
-    std::string heading = tr(STR_DELETE) + std::string("? ");
-
-    startActivityForResult(std::make_unique<ConfirmationActivity>(renderer, mappedInput, heading, entry), handler);
+    // --- LONG PRESS ACTION: FILE OPTIONS OVERLAY ---
+    openFileActions();
     return;
   } else {
     // --- SHORT PRESS ACTION: OPEN/NAVIGATE ---
@@ -316,6 +285,11 @@ void FileBrowserActivity::activateSelected(const bool forceDelete) {
 }
 
 bool FileBrowserActivity::handleCustomInput() {
+  // While the actions overlay is up, buttons are handled in handleButtons()
+  // and touch routes to the dialog options only (buildScreen registers no
+  // list rows); long-Back-to-root must not fire underneath it.
+  if (actionsOpen) return false;
+
   // Long press BACK (1s+) goes to root folder (Books mode only).
   // In firmware-pick mode we keep navigation simple: short Back = up dir / cancel.
   if (mode == Mode::Books && mappedInput.wasReleased(MappedInputManager::Button::Back) &&
@@ -337,6 +311,30 @@ bool FileBrowserActivity::handleCustomInput() {
 }
 
 bool FileBrowserActivity::handleButtons() {
+  if (actionsOpen) {
+    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+      actionsOpen = false;
+      requestUpdate(true);
+      return true;
+    }
+    if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+      onFileAction(actionsOptionValue(actionsSelected));
+      return true;
+    }
+    if (mappedInput.wasReleased(MappedInputManager::Button::Up)) {
+      actionsSelected = (actionsSelected + actionsOptionCount() - 1) % actionsOptionCount();
+      requestUpdate(true);
+      return true;
+    }
+    if (mappedInput.wasReleased(MappedInputManager::Button::Down)) {
+      actionsSelected = (actionsSelected + 1) % actionsOptionCount();
+      requestUpdate(true);
+      return true;
+    }
+    // Unconsumed: fall through so dialog taps still route via ACTION_FILE_OPT.
+    return false;
+  }
+
   if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
     activateSelected();
     return true;
@@ -380,6 +378,140 @@ bool FileBrowserActivity::handleButtons() {
   return false;
 }
 
+void FileBrowserActivity::openFileActions() {
+  if (files.empty() || nav.selected < 0 || nav.selected >= listCount()) return;
+  actionsEntry = files[nav.selected];
+  actionsIsDir = actionsEntry.back() == '/';
+  actionsSelected = 0;
+  actionsOpen = true;
+  requestUpdate(true);
+}
+
+void FileBrowserActivity::fileActionTrampoline(const fui::ActionEvent& event, void* user) {
+  static_cast<FileBrowserActivity*>(user)->onFileAction(event.value);
+}
+
+void FileBrowserActivity::onFileAction(const int value) {
+  actionsOpen = false;
+  app.clearTapFlash();
+  switch (value) {
+    case OPT_MOVE_BOOKS:
+      moveEntry("/Books");
+      break;
+    case OPT_MOVE_MUSIC:
+      moveEntry("/Music");
+      break;
+    case OPT_DELETE:
+      promptDelete();
+      break;
+    default:  // OPT_CANCEL
+      requestUpdate(true);
+      break;
+  }
+}
+
+void FileBrowserActivity::buildFileActions(UiScreen& screen) {
+  const char* labels[4];
+  const int count = actionsOptionCount();
+  if (actionsIsDir) {
+    labels[0] = tr(STR_DELETE);
+    labels[1] = tr(STR_CANCEL);
+  } else {
+    labels[0] = tr(STR_MOVE_TO_BOOKS);
+    labels[1] = tr(STR_MOVE_TO_MUSIC);
+    labels[2] = tr(STR_DELETE);
+    labels[3] = tr(STR_CANCEL);
+  }
+
+  fui::DialogOption options[4];
+  for (int i = 0; i < count; ++i) {
+    options[i].label = labels[i];
+    options[i].action = ACTION_FILE_OPT;
+    options[i].value = static_cast<int16_t>(actionsOptionValue(i));
+    options[i].state = i == actionsSelected ? fui::StateFocused : fui::StateNormal;
+  }
+
+  fui::OptionDialogProps props;
+  props.title = actionsEntry.c_str();
+  props.options = options;
+  props.optionCount = static_cast<uint8_t>(count);
+  props.verticalOptions = true;
+  props.titleText = screen.theme().smallText;
+  props.titleText.bold = true;
+  props.buttonText = screen.theme().smallText;
+  props.inputMask = fui::InputTouch;
+  props.dimBackground = true;
+  // defaultPopupStyles() has no border; opt one in with the theme's popup
+  // frame metrics, matching ScribeListActivity's bucket picker.
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  props.styles = fui::defaultPopupStyles();
+  props.styles.normal.border = fui::Paint::solid(fui::Color::Black);
+  props.styles.normal.borderWidth = static_cast<uint8_t>(metrics.popupFrameThickness);
+  props.styles.normal.radius = static_cast<uint8_t>(metrics.popupCornerRadius);
+
+  const fui::Rect body = screen.body();
+  int16_t width = static_cast<int16_t>(renderer.getScreenWidth() * 3 / 4);
+  if (width > body.width) width = body.width;
+  int16_t height = fui::optionDialogHeight(screen.target(), props, width);
+  if (height > body.height) height = body.height;
+  fui::optionDialog(screen.frame(), fui::centeredRect(body, fui::Size{width, height}), props);
+}
+
+void FileBrowserActivity::promptDelete() {
+  std::string cleanBasePath = basepath;
+  if (cleanBasePath.back() != '/') cleanBasePath += "/";
+  const std::string fullPath = cleanBasePath + actionsEntry;
+
+  auto handler = [this, fullPath](const ActivityResult& res) {
+    if (res.isCancelled) {
+      LOG_DBG("FileBrowser", "Delete cancelled by user");
+      return;
+    }
+    LOG_DBG("FileBrowser", "Attempting to delete: %s", fullPath.c_str());
+    if (removeDirFile(fullPath)) {
+      reloadListClamped();
+    } else {
+      LOG_ERR("FileBrowser", "Failed to delete: %s", fullPath.c_str());
+    }
+  };
+
+  std::string heading = tr(STR_DELETE) + std::string("? ");
+  startActivityForResult(std::make_unique<ConfirmationActivity>(renderer, mappedInput, heading, actionsEntry), handler);
+}
+
+void FileBrowserActivity::moveEntry(const char* dstDir) {
+  std::string cleanBasePath = basepath;
+  if (cleanBasePath.back() != '/') cleanBasePath += "/";
+  const std::string fullPath = cleanBasePath + actionsEntry;
+
+  const BookMoveResult res = moveBookFile(fullPath, dstDir);
+  if (res != BookMoveResult::Ok) {
+    {
+      // drawPopup paints and flushes; hold the lock so the render task does
+      // not repaint over it mid-draw.
+      RenderLock lock(*this);
+      GUI.drawPopup(renderer, res == BookMoveResult::DestExists ? tr(STR_MOVE_TARGET_EXISTS) : tr(STR_MOVE_FAILED));
+    }
+    delay(1500);
+  }
+  reloadListClamped();
+}
+
+void FileBrowserActivity::reloadListClamped() {
+  {
+    // buildScreen() reads the row caches on the render task; see loop().
+    RenderLock lock(*this);
+    loadFiles();
+    if (files.empty()) {
+      nav.selected = 0;
+    } else if (nav.selected >= listCount()) {
+      nav.selected = listCount() - 1;
+    }
+    nav.follow(listCount());
+  }
+  requestUpdate(true);
+}
+
 std::string getFileName(std::string filename) {
   if (filename.back() == '/') {
     filename.pop_back();
@@ -405,6 +537,14 @@ void FileBrowserActivity::buildScreen(UiScreen& screen) {
   // Content below the GUI.drawHeader band, above the button hints.
   screen.setContentMargin(fui::Insets{static_cast<int16_t>(metrics.topPadding + metrics.headerHeight), 0,
                                       static_cast<int16_t>(metrics.buttonHintsHeight), 0});
+
+  if (actionsOpen) {
+    // Overlay only: the list registers no hit regions while the dialog is up,
+    // so taps can only land on the dialog options.
+    buildFileActions(screen);
+    return;
+  }
+
   screen.spacer(static_cast<int16_t>(metrics.verticalSpacing));
 
   // Full path band at the bottom: separator on top, left-truncated so the

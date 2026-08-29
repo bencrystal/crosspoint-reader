@@ -15,6 +15,26 @@ class FileBrowserActivity final : public UiListActivity {
   // Deletion
   bool removeDirFile(const std::string& fullPath);
 
+  // Long-press file actions overlay (Books mode): Move to Books / Move to
+  // Music / Delete / Cancel; directories get Delete / Cancel only.
+  static constexpr freeink::ui::ActionId ACTION_FILE_OPT = ACTION_USER;
+  enum FileAction { OPT_MOVE_BOOKS = 0, OPT_MOVE_MUSIC = 1, OPT_DELETE = 2, OPT_CANCEL = 3 };
+  bool actionsOpen = false;
+  int actionsSelected = 0;   // option array index, not FileAction value
+  std::string actionsEntry;  // list entry the overlay targets (dirs end in '/')
+  bool actionsIsDir = false;
+  int actionsOptionCount() const { return actionsIsDir ? 2 : 4; }
+  int actionsOptionValue(int index) const { return actionsIsDir ? index + OPT_DELETE : index; }
+  static void fileActionTrampoline(const freeink::ui::ActionEvent& event, void* user);
+  void onFileAction(int value);
+  void openFileActions();
+  void buildFileActions(UiScreen& screen);
+  void promptDelete();
+  void moveEntry(const char* dstDir);
+  // Reload the directory under the render lock and clamp the selection after
+  // a delete/move shrank the list.
+  void reloadListClamped();
+
   Mode mode = Mode::Books;
 
   // Files state

@@ -18,22 +18,59 @@
 #include "MappedInputManager.h"
 #include "OpdsServerStore.h"
 #include "RecentBooksStore.h"
+#include "activities/inkdrop/InkdropActivity.h"
 #include "activities/scribe/ScribeListActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 
+namespace {
+// Pre-sized BMP for the Pineapple meme tile; text label fallback when absent.
+constexpr const char* pineappleTileBmp = "/.crosspoint/pineapple-tile.bmp";
+}  // namespace
+
 int HomeActivity::getMenuItemCount() const {
-  int count = 4;  // File Browser, Recents, File transfer, Settings
-  if (!recentBooks.empty()) {
-    count += recentBooks.size();
-  }
-  if (hasOpdsServers) {
-    count++;
-  }
+  return static_cast<int>(recentBooks.size() + gridTiles.size() + bottomTiles.size());
+}
+
+void HomeActivity::buildTiles() {
+  gridTiles.clear();
+  gridTiles.reserve(6);
+  gridTiles.push_back({HomeMenuItem::FILE_BROWSER, {tr(STR_BOOKS), UIIcon::Book, nullptr}});
+  gridTiles.push_back({HomeMenuItem::MUSIC, {tr(STR_MUSIC), UIIcon::Folder, nullptr}});
   if (hasScribeConfig) {
-    count++;
+    gridTiles.push_back({HomeMenuItem::INKDROP, {tr(STR_INKDROP), UIIcon::Transfer, nullptr}});
   }
-  return count;
+  gridTiles.push_back({HomeMenuItem::RECENTS, {tr(STR_MENU_RECENT_BOOKS), UIIcon::Recent, nullptr}});
+  if (hasScribeConfig) {
+    gridTiles.push_back({HomeMenuItem::SCRIBE, {tr(STR_SCRIBE), UIIcon::Bookmark, nullptr}});
+  }
+  gridTiles.push_back({HomeMenuItem::PINEAPPLE, {tr(STR_PINEAPPLE), UIIcon::Image, pineappleTileBmp}});
+
+  bottomTiles.clear();
+  bottomTiles.reserve(3);
+  bottomTiles.push_back({HomeMenuItem::FILE_TRANSFER, {tr(STR_FILE_TRANSFER), UIIcon::Transfer, nullptr}});
+  if (hasOpdsServers) {
+    bottomTiles.push_back({HomeMenuItem::OPDS_BROWSER, {tr(STR_OPDS_BROWSER), UIIcon::Library, nullptr}});
+  }
+  bottomTiles.push_back({HomeMenuItem::SETTINGS_MENU, {tr(STR_SETTINGS_TITLE), UIIcon::Settings, nullptr}});
+}
+
+int HomeActivity::tileIndexOf(HomeMenuItem item) const {
+  for (size_t i = 0; i < gridTiles.size(); ++i) {
+    if (gridTiles[i].item == item) return static_cast<int>(i);
+  }
+  for (size_t i = 0; i < bottomTiles.size(); ++i) {
+    if (bottomTiles[i].item == item) return static_cast<int>(gridTiles.size() + i);
+  }
+  return 0;
+}
+
+HomeMenuItem HomeActivity::tileItemAt(int tileIndex) const {
+  if (tileIndex < 0) return HomeMenuItem::NONE;
+  if (tileIndex < static_cast<int>(gridTiles.size())) return gridTiles[tileIndex].item;
+  const int bottomIndex = tileIndex - static_cast<int>(gridTiles.size());
+  if (bottomIndex < static_cast<int>(bottomTiles.size())) return bottomTiles[bottomIndex].item;
+  return HomeMenuItem::NONE;
 }
 
 void HomeActivity::loadRecentBooks(int maxBooks) {
@@ -121,11 +158,10 @@ void HomeActivity::onEnter() {
 
   const auto& metrics = UITheme::getInstance().getMetrics();
   loadRecentBooks(metrics.homeRecentBooksCount);
+  buildTiles();
 
   const auto base = static_cast<int>(recentBooks.size());
-  selectorIndex = initialMenuItem == HomeMenuItem::NONE
-                      ? 0
-                      : base + menuItemToIndex(initialMenuItem, hasOpdsServers, hasScribeConfig);
+  selectorIndex = initialMenuItem == HomeMenuItem::NONE ? 0 : base + tileIndexOf(initialMenuItem);
 
   // Trigger first update
   requestUpdate();
@@ -183,29 +219,7 @@ void HomeActivity::loop() {
       onSelectBook(recentBooks[selectorIndex].path);
       return;
     }
-    const int menuIndex = selectorIndex - static_cast<int>(recentBooks.size());
-    switch (indexToMenuItem(menuIndex, hasOpdsServers, hasScribeConfig)) {
-      case HomeMenuItem::FILE_BROWSER:
-        onFileBrowserOpen();
-        break;
-      case HomeMenuItem::RECENTS:
-        onRecentsOpen();
-        break;
-      case HomeMenuItem::OPDS_BROWSER:
-        onOpdsBrowserOpen();
-        break;
-      case HomeMenuItem::SCRIBE:
-        onScribeOpen();
-        break;
-      case HomeMenuItem::FILE_TRANSFER:
-        onFileTransferOpen();
-        break;
-      case HomeMenuItem::SETTINGS_MENU:
-        onSettingsOpen();
-        break;
-      default:
-        break;
-    }
+    activateItem(tileItemAt(selectorIndex - static_cast<int>(recentBooks.size())));
   };
 
   buttonNavigator.onNext([this, menuCount] {
@@ -225,6 +239,19 @@ void HomeActivity::loop() {
     return;
   }
   if (swipe == MappedInputManager::SwipeDir::Down) {
+    selectorIndex = ButtonNavigator::previousIndex(selectorIndex, menuCount);
+    requestUpdate();
+    return;
+  }
+
+  // Left/Right step the flat selection too, so the 2-column grid can be
+  // walked horizontally with the front buttons.
+  if (mappedInput.wasReleased(MappedInputManager::Button::Right)) {
+    selectorIndex = ButtonNavigator::nextIndex(selectorIndex, menuCount);
+    requestUpdate();
+    return;
+  }
+  if (mappedInput.wasReleased(MappedInputManager::Button::Left)) {
     selectorIndex = ButtonNavigator::previousIndex(selectorIndex, menuCount);
     requestUpdate();
     return;
@@ -258,21 +285,38 @@ void HomeActivity::loop() {
     return;
   }
 
-  const int menuTop = metrics.homeTopPadding + metrics.homeCoverTileHeight + metrics.homeMenuTopOffset;
-  const int renderedMenuSelection =
-      metrics.homeContinueReadingInMenu ? selectorIndex : selectorIndex - recentBooks.size();
-  const int renderedMenuCount =
-      menuCount - (metrics.homeContinueReadingInMenu ? 0 : static_cast<int>(recentBooks.size()));
-  int menuRow = -1;
-  // Row height from the theme, not the metrics table: RoundedRaff draws
-  // font-derived rows and the touch grid must match the visuals exactly.
-  const int menuRowHeight = GUI.getMenuRowHeight(renderer);
-  const auto menuTouch = mappedInput.rowTouch(menuRow, menuTop, menuRowHeight + metrics.menuSpacing, renderedMenuCount,
-                                              0, INT32_MAX, menuRowHeight);
-  if (menuTouch != MappedInputManager::RowTouch::None) {
-    const int touchedIndex =
-        metrics.homeContinueReadingInMenu ? menuRow : menuRow + static_cast<int>(recentBooks.size());
-    if (menuTouch == MappedInputManager::RowTouch::Down) {
+  // Tile touch bands come from the same layout the theme draws with, so hits
+  // always match the visuals.
+  const int gridTop = metrics.homeTopPadding + metrics.homeCoverTileHeight + metrics.homeMenuTopOffset;
+  const Rect gridRect{0, gridTop, renderer.getScreenWidth(),
+                      renderer.getScreenHeight() - gridTop - metrics.buttonHintsHeight};
+  const int gridCount = static_cast<int>(gridTiles.size());
+  const auto layout = GUI.appGridLayout(renderer, gridRect, gridCount, static_cast<int>(bottomTiles.size()));
+
+  int touchedTile = -1;
+  auto tileTouch = MappedInputManager::RowTouch::None;
+  for (int row = 0; row < layout.rows && tileTouch == MappedInputManager::RowTouch::None; ++row) {
+    const int colsInRow = std::min(2, gridCount - row * 2);
+    const int rowTop = gridRect.y + row * (layout.tileH + layout.gap);
+    int col = -1;
+    tileTouch = mappedInput.colTouch(col, layout.colX[0], layout.tileW + layout.gap, colsInRow, rowTop,
+                                     rowTop + layout.tileH, layout.tileW);
+    if (tileTouch != MappedInputManager::RowTouch::None) {
+      touchedTile = row * 2 + col;
+    }
+  }
+  if (tileTouch == MappedInputManager::RowTouch::None && !bottomTiles.empty()) {
+    int col = -1;
+    tileTouch =
+        mappedInput.colTouch(col, layout.colX[0], layout.bottomItemW + layout.gap, static_cast<int>(bottomTiles.size()),
+                             layout.bottomTop, layout.bottomTop + layout.bottomRowH, layout.bottomItemW);
+    if (tileTouch != MappedInputManager::RowTouch::None) {
+      touchedTile = gridCount + col;
+    }
+  }
+  if (tileTouch != MappedInputManager::RowTouch::None) {
+    const int touchedIndex = static_cast<int>(recentBooks.size()) + touchedTile;
+    if (tileTouch == MappedInputManager::RowTouch::Down) {
       if (selectorIndex != touchedIndex) {
         selectorIndex = touchedIndex;
         requestUpdate();
@@ -315,37 +359,29 @@ void HomeActivity::render(RenderLock&&) {
                           recentBooks, selectorIndex, coverRendered, coverBufferStored, bufferRestored,
                           std::bind(&HomeActivity::storeCoverBuffer, this));
 
-  // Build menu items dynamically
-  std::vector<const char*> menuItems = {tr(STR_BROWSE_FILES), tr(STR_MENU_RECENT_BOOKS), tr(STR_FILE_TRANSFER),
-                                        tr(STR_SETTINGS_TITLE)};
-  std::vector<UIIcon> menuIcons = {Folder, Recent, Transfer, Settings};
-
-  if (hasOpdsServers) {
-    menuItems.insert(menuItems.begin() + 2, tr(STR_OPDS_BROWSER));
-    menuIcons.insert(menuIcons.begin() + 2, Library);
+  // Themes whose cover tile ignores the selector (RoundedRaff) previously
+  // showed selection via a Continue Reading menu row; draw a border around the
+  // recorded cover rect instead when a hero cover is focused.
+  if (metrics.homeContinueReadingInMenu && !recentBooks.empty() &&
+      selectorIndex < static_cast<int>(recentBooks.size())) {
+    renderer.drawRect(coverRectX + 1, coverRectY + 1, coverRectW - 2, coverRectH - 2);
+    renderer.drawRect(coverRectX + 2, coverRectY + 2, coverRectW - 4, coverRectH - 4);
   }
 
-  if (hasScribeConfig) {
-    const int pos = hasOpdsServers ? 3 : 2;
-    menuItems.insert(menuItems.begin() + pos, tr(STR_SCRIBE));
-    menuIcons.insert(menuIcons.begin() + pos, Bookmark);
+  std::vector<BaseTheme::AppGridCell> gridCells;
+  gridCells.reserve(gridTiles.size());
+  for (const HomeTile& tile : gridTiles) {
+    gridCells.push_back(tile.cell);
+  }
+  std::vector<BaseTheme::AppGridCell> bottomCells;
+  bottomCells.reserve(bottomTiles.size());
+  for (const HomeTile& tile : bottomTiles) {
+    bottomCells.push_back(tile.cell);
   }
 
-  if (metrics.homeContinueReadingInMenu && !recentBooks.empty()) {
-    // Insert Continue Reading at the top if enabled in theme
-    menuItems.insert(menuItems.begin(), tr(STR_CONTINUE_READING));
-    menuIcons.insert(menuIcons.begin(), Book);
-  }
-
-  GUI.drawButtonMenu(
-      renderer,
-      Rect{0, metrics.homeTopPadding + metrics.homeCoverTileHeight + metrics.homeMenuTopOffset, pageWidth,
-           pageHeight - (metrics.headerHeight + metrics.homeTopPadding + metrics.verticalSpacing +
-                         metrics.homeMenuTopOffset + metrics.buttonHintsHeight)},
-      static_cast<int>(menuItems.size()),
-      metrics.homeContinueReadingInMenu ? selectorIndex : selectorIndex - recentBooks.size(),
-      [&menuItems](int index) { return std::string(menuItems[index]); },
-      [&menuIcons](int index) { return menuIcons[index]; });
+  const int gridTop = metrics.homeTopPadding + metrics.homeCoverTileHeight + metrics.homeMenuTopOffset;
+  GUI.drawAppGrid(renderer, Rect{0, gridTop, pageWidth, pageHeight - gridTop - metrics.buttonHintsHeight}, gridCells,
+                  bottomCells, selectorIndex - static_cast<int>(recentBooks.size()));
 
   const auto labels = mappedInput.mapLabels(recentBooks.empty() ? "" : tr(STR_RESUME), tr(STR_SELECT), tr(STR_DIR_UP),
                                             tr(STR_DIR_DOWN));
@@ -364,16 +400,44 @@ void HomeActivity::render(RenderLock&&) {
 
 void HomeActivity::onSelectBook(const std::string& path) { activityManager.goToReader(path); }
 
-void HomeActivity::onFileBrowserOpen() { activityManager.goToFileBrowser(); }
-
-void HomeActivity::onRecentsOpen() { activityManager.goToRecentBooks(); }
-
-void HomeActivity::onSettingsOpen() { activityManager.goToSettings(); }
-
-void HomeActivity::onFileTransferOpen() { activityManager.goToFileTransfer(); }
-
-void HomeActivity::onOpdsBrowserOpen() { activityManager.goToBrowser(); }
+void HomeActivity::activateItem(HomeMenuItem item) {
+  switch (item) {
+    case HomeMenuItem::FILE_BROWSER:
+      activityManager.goToFileBrowser("/Books");
+      break;
+    case HomeMenuItem::MUSIC:
+      activityManager.goToFileBrowser("/Music");
+      break;
+    case HomeMenuItem::INKDROP:
+      onInkdropOpen();
+      break;
+    case HomeMenuItem::RECENTS:
+      activityManager.goToRecentBooks();
+      break;
+    case HomeMenuItem::SCRIBE:
+      onScribeOpen();
+      break;
+    case HomeMenuItem::PINEAPPLE:
+      activityManager.goToReader("/sleep-overlay.png");
+      break;
+    case HomeMenuItem::OPDS_BROWSER:
+      activityManager.goToBrowser();
+      break;
+    case HomeMenuItem::FILE_TRANSFER:
+      activityManager.goToFileTransfer();
+      break;
+    case HomeMenuItem::SETTINGS_MENU:
+      activityManager.goToSettings();
+      break;
+    default:
+      break;
+  }
+}
 
 void HomeActivity::onScribeOpen() {
   activityManager.replaceActivity(std::make_unique<ScribeListActivity>(renderer, mappedInput));
+}
+
+void HomeActivity::onInkdropOpen() {
+  activityManager.replaceActivity(std::make_unique<InkdropActivity>(renderer, mappedInput));
 }
