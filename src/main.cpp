@@ -27,6 +27,7 @@
 
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
+#include "InkdropSync.h"
 #include "KOReaderCredentialStore.h"
 #include "MappedInputManager.h"
 #include "OpdsServerStore.h"
@@ -193,6 +194,10 @@ static void runHeadlessScribeSyncAndSleep() {
       }
       if (WiFi.status() == WL_CONNECTED) {
         LOG_INF("SCRB", "Headless sync: %s", store.sync() ? "ok" : "failed");
+        if (!store.inkdropUrl().empty()) {
+          const int n = InkdropSync::run(store.inkdropUrl(), store.scribeToken());
+          LOG_INF("INKD", "Inkdrop sync: %d downloaded", n);
+        }
       } else {
         LOG_ERR("SCRB", "Headless sync: WiFi connect timeout");
       }

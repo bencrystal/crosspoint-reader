@@ -67,6 +67,7 @@ bool ScribeStore::loadConfig() {
   }
   apiUrl = url;
   token = tok;
+  inkdropApiUrl = doc["inkdrop_url"] | "";
   refreshMins = doc["refresh_minutes"] | 15;
   if (refreshMins < 1) refreshMins = 15;
   configLoaded = true;

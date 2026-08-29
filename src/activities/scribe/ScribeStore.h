@@ -32,6 +32,9 @@ class ScribeStore {
   bool loadConfig();
   bool hasConfig() const { return configLoaded; }
   int refreshMinutes() const { return refreshMins; }
+  // Optional Inkdrop send-to-ereader API base url; empty = feature off.
+  const std::string& inkdropUrl() const { return inkdropApiUrl; }
+  const std::string& scribeToken() const { return token; }
 
   // Populates todos/buckets from the SD cache and re-applies pending ops.
   void loadCache();
@@ -73,7 +76,8 @@ class ScribeStore {
   void loadPending();
   void applyPendingToTodos();
 
-  std::string apiUrl;  // full todos endpoint, e.g. https://host/api/scribe/todos
+  std::string apiUrl;         // full todos endpoint, e.g. https://host/api/scribe/todos
+  std::string inkdropApiUrl;  // e.g. https://host/api/inkdrop; empty = off
   std::string token;
   int refreshMins = 15;
   bool configLoaded = false;
