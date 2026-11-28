@@ -39,6 +39,45 @@ class EpubReaderActivity final : public ReaderActivity {
   static constexpr uint8_t MAX_PAGE_LOAD_RETRIES = 3;
   bool skipNextButtonCheck = false;
   bool automaticPageTurnActive = false;
+
+  // Speed-reading pacer: an underline advances line by line at a words-per-minute
+  // rate, auto-turning the page after the last line. The page body never redraws;
+  // each tick restores the framebuffer strip under the old mark and draws the new
+  // one, so a single FAST (DU) refresh per line is the only panel traffic.
+  struct PacerBand {
+    int16_t x;       // screen-coords left edge of the line's text
+    int16_t y;       // screen-coords top row of the underline strip
+    uint16_t w;      // text width in pixels
+    uint16_t words;  // word count, sets this line's dwell time
+  };
+  static constexpr uint8_t PACER_MARK_HEIGHT = 3;
+  static constexpr unsigned long PACER_MIN_DWELL_MS = 600;
+  // Worst case is portrait: a full-width logical strip rotates to a 480-row
+  // panel rect whose 3-column width aligns out to 16 bits -> 2 bytes * 480 rows.
+  static constexpr size_t PACER_STRIP_BUF_BYTES = 1024;
+  bool pacerActive = false;
+  // False when the current page's render involved a grayscale pass (images):
+  // the panel's differential baseline then diverges from the framebuffer, so
+  // ticks fall back to full FAST refreshes instead of windowed diffs.
+  bool pacerWindowOk = true;
+  uint16_t pacerWpm = 0;
+  int pacerLineIdx = -1;
+  unsigned long pacerNextAdvanceMs = 0;
+  std::vector<PacerBand> pacerBands;
+  // Saved framebuffer strip under the current mark (restores exactly, so the
+  // mark can cross glyph descenders without corrupting them). Sized for the
+  // widest aligned panel-memory rect a full-width strip produces; allocated on
+  // pacer start, freed on stop.
+  std::unique_ptr<uint8_t[]> pacerStripBuf;
+  size_t pacerStripSavedBytes = 0;
+  PacerBand pacerSavedStrip{};
+  void togglePacer(uint8_t selectedPacerOption);
+  void stopPacer();
+  void capturePacerBands(const Page& page, int marginLeft, int marginTop);
+  void drawPacerMark(size_t idx);
+  void restorePacerStrip();
+  unsigned long pacerDwellMs(size_t idx) const;
+  void pacerTick();
   bool showBookmarkMessage = false;
   bool showDictionaryMessage = false;
   unsigned long dictionaryMessageTime = 0UL;
@@ -141,6 +180,9 @@ class EpubReaderActivity final : public ReaderActivity {
   void onReturnFromEndOfBook() override;
 
   bool skipLoopDelay() override;
+
+  // Timed reading modes must not be cut short by the inactivity timer.
+  bool preventAutoSleep() override { return pacerActive || automaticPageTurnActive; }
 
   ScreenshotInfo getScreenshotInfo() const override;
   CrossPointPosition getCurrentPosition() const;

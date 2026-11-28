@@ -19,6 +19,7 @@ class EpubReaderMenuActivity final : public UiListActivity {
     FRONTLIGHT,
     GO_TO_PERCENT,
     AUTO_PAGE_TURN,
+    PACER,
     ROTATE_SCREEN,
     BOOKMARKS,
     TOGGLE_BOOKMARK,
@@ -50,7 +51,7 @@ class EpubReaderMenuActivity final : public UiListActivity {
   // fixed-capacity array avoids any heap allocation for the row list. Labels
   // are set once in the constructor (buildMenuRowItems()); buildScreen()
   // only refreshes rows whose values reflect live state.
-  static constexpr size_t MAX_MENU_ITEMS = 17;
+  static constexpr size_t MAX_MENU_ITEMS = 18;
   freeink::ui::ListItem menuRowItems[MAX_MENU_ITEMS]{};
   void buildMenuRowItems();
 
@@ -74,9 +75,12 @@ class EpubReaderMenuActivity final : public UiListActivity {
   std::string title = "Reader Menu";
   uint8_t pendingOrientation = 0;
   uint8_t selectedPageTurnOption = 0;
+  uint8_t selectedPacerOption = 0;
   const std::vector<StrId> orientationLabels = {StrId::STR_PORTRAIT, StrId::STR_LANDSCAPE_CW, StrId::STR_INVERTED,
                                                 StrId::STR_LANDSCAPE_CCW};
   const std::vector<const char*> pageTurnLabels = {I18N.get(StrId::STR_STATE_OFF), "1", "3", "6", "12"};
+  const std::vector<const char*> pacerLabels = {
+      I18N.get(StrId::STR_STATE_OFF), "150", "200", "250", "300", "350", "400", "500", "600"};
   int currentPage = 0;
   int totalPages = 0;
   int bookProgressPercent = 0;

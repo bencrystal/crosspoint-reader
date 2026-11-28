@@ -62,6 +62,16 @@ class KeyboardEntryActivity : public Activity {
   bool confirmHeld = false;
   bool confirmLongHandled = false;
 
+  // A render ran while an async refresh was still on the panel: the
+  // framebuffer is newer than the glass. loop() re-renders once the panel is
+  // idle, so keystrokes made during a waveform coalesce into one refresh.
+  bool displayDeferred = false;
+
+  // OK-key burst guard (see QWERTY_KEY_ENTER in activateValue).
+  static constexpr unsigned long OK_AFTER_TYPING_GUARD_MS = 400;
+  unsigned long lastTextKeyMs = 0;
+  bool asyncGateLogged = false;
+
   bool cursorMode = false;
   bool togglePos = false;
   size_t cursorPos = 0;  // byte offset into text (always on a code point boundary)

@@ -81,6 +81,14 @@ class MappedInputManager {
   // Back = left-to-right swipe anchored at the left edge. Public so swipe-mode
   // page turns (reader) can exclude it from a plain SwipeDir::Right.
   bool wasBackGesture() const;
+  // Strict back swipe for text-entry screens: starts in the left edge band AND
+  // travels at least 40% of the screen width, strongly horizontal. The lenient
+  // wasBackGesture() has no distance floor, so key taps on left-side keys that
+  // drift a few pixels rightward constantly classify as Back while typing.
+  bool wasDeliberateBackSwipe() const;
+  // Physical button release only — without the gesture/power-click synthesis
+  // wasReleased() layers on top.
+  bool wasPhysicalButtonReleased(Button button) const;
   // Home-key boards use a short Home-key tap to exit; their bottom-edge swipe
   // is intentionally unused. Other boards retain the bottom-edge Home gesture.
   // The reader menu remains on its existing top-edge gesture and middle tap.

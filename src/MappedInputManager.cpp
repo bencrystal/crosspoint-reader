@@ -270,6 +270,19 @@ bool MappedInputManager::wasBackGesture() const {
   return wasEdgeSwipe(fui::ScreenEdge::Left);
 }
 
+bool MappedInputManager::wasDeliberateBackSwipe() const {
+  int sx, sy, ex, ey;
+  if (!decodeSwipe(sx, sy, ex, ey)) return false;
+  const int screenW = renderer.getScreenWidth();
+  const int dx = ex - sx;
+  const int ady = ey > sy ? ey - sy : sy - ey;
+  return sx <= screenW / 4 && dx >= (screenW * 2) / 5 && dx > 2 * ady;
+}
+
+bool MappedInputManager::wasPhysicalButtonReleased(const Button button) const {
+  return mapButton(button, &HalGPIO::wasReleased);
+}
+
 bool MappedInputManager::wasTopEdgeDownSwipe() const { return wasEdgeSwipe(fui::ScreenEdge::Top); }
 
 bool MappedInputManager::wasBottomEdgeUpSwipe() const { return wasEdgeSwipe(fui::ScreenEdge::Bottom); }

@@ -160,7 +160,9 @@ const fui::KeyboardLayout& KeyboardEntryActivity::currentLayout() const {
     if (urlPanel) return URL_SNIPPET_LAYOUT;
     return shifted ? URL_SHIFT_LAYOUT : URL_LAYOUT;
   }
-  return fui::builtinKeyboardLayout(layoutId, shifted, false, /*numberRow=*/true);
+  // No number row: digits live behind ?123, and the freed row lets the
+  // remaining four rows use taller, easier-to-hit keys.
+  return fui::builtinKeyboardLayout(layoutId, shifted, false, /*numberRow=*/false);
 }
 
 const fui::KeyboardKey* KeyboardEntryActivity::selectedKey() const {
@@ -290,6 +292,15 @@ bool KeyboardEntryActivity::activateValue(const int16_t value, const bool longPr
       clampSelection();
       return true;
     case fui::QWERTY_KEY_ENTER:
+      // Burst guard: a stray tap near Space can land on OK mid-burst and
+      // silently finish the entry. A deliberate OK is never within a few
+      // hundred ms of a processed text key, so drop the suspicious one.
+      if (lastTextKeyMs != 0 && millis() - lastTextKeyMs < OK_AFTER_TYPING_GUARD_MS) {
+        LOG_DBG("KBD", "OK suppressed: %lums after last text key", millis() - lastTextKeyMs);
+        return false;
+      }
+      LOG_DBG("KBD", "OK key: completing entry (%lums after last text key)",
+              lastTextKeyMs != 0 ? millis() - lastTextKeyMs : 0UL);
       onComplete(text);
       return false;
     case fui::QWERTY_KEY_BACKSPACE:
@@ -298,6 +309,7 @@ bool KeyboardEntryActivity::activateValue(const int16_t value, const bool longPr
         cursorPos = 0;
         return true;
       }
+      lastTextKeyMs = millis();
       delPressCount++;
       if (delPressCount >= 2) {
         hintVisible = true;
@@ -313,6 +325,7 @@ bool KeyboardEntryActivity::activateValue(const int16_t value, const bool longPr
       const char* out = longPress ? fui::keyboardAltOutputFor(layer, value) : nullptr;
       if (!out) out = fui::keyboardOutputFor(layer, value);
       if (!out) return false;
+      lastTextKeyMs = millis();
       insertUtf8(out);
       if (shifted && !symbols) {
         shifted = false;  // shift auto-releases after one character
@@ -491,6 +504,12 @@ fui::Rect KeyboardEntryActivity::keyboardRect() const {
 }
 
 void KeyboardEntryActivity::loop() {
+  // Flush a render that skipped its panel push because a waveform was running.
+  if (displayDeferred && !renderer.refreshBusy()) {
+    displayDeferred = false;
+    requestUpdate();
+  }
+
   int tx = 0;
   int ty = 0;
 
@@ -676,8 +695,19 @@ void KeyboardEntryActivity::loop() {
     confirmLongHandled = false;
   }
 
-  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
-    onCancel();
+  // Cancel on the physical Back button or a strict long back swipe only. The
+  // lenient synthesized Back (any left-edge rightward drift) fires constantly
+  // from key taps while typing; wasDeliberateBackSwipe requires real travel.
+  if (mappedInput.wasPhysicalButtonReleased(MappedInputManager::Button::Back) ||
+      mappedInput.wasDeliberateBackSwipe()) {
+    // Mid-burst guard, same rationale as the OK key: a deliberate cancel
+    // doesn't happen within a beat of a processed text key.
+    if (lastTextKeyMs != 0 && millis() - lastTextKeyMs < OK_AFTER_TYPING_GUARD_MS) {
+      LOG_DBG("KBD", "Back suppressed: %lums after last text key", millis() - lastTextKeyMs);
+    } else {
+      LOG_DBG("KBD", "Back: cancelling entry");
+      onCancel();
+    }
   }
 
   if (hintVisible && !cursorMode && millis() - hintShowTime > 4000) {
@@ -951,7 +981,25 @@ void KeyboardEntryActivity::render(RenderLock&&) {
 
   GUI.drawSideButtonHints(renderer, ">", "<");
 
-  renderer.displayBuffer();
+  // Fast typing: fire the refresh asynchronously and keep sampling input while
+  // the panel runs its waveform. If one is still in flight, skip the panel push
+  // entirely (the framebuffer and interactions table above are current) and let
+  // loop() re-render once the panel is idle — keystrokes landing mid-waveform
+  // coalesce into that one refresh instead of blocking the touch sampler.
+  if (!asyncGateLogged) {
+    asyncGateLogged = true;
+    LOG_DBG("KBD", "display path: shadowAsync=%d", renderer.supportsShadowAsync() ? 1 : 0);
+  }
+  if (renderer.supportsShadowAsync()) {
+    if (renderer.refreshBusy()) {
+      displayDeferred = true;
+    } else {
+      displayDeferred = false;
+      renderer.displayBufferAsync();
+    }
+  } else {
+    renderer.displayBuffer();
+  }
 }
 
 void KeyboardEntryActivity::onComplete(std::string text) {

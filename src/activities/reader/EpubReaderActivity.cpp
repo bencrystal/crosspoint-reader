@@ -336,6 +336,7 @@ void EpubReaderActivity::openReaderMenu() {
                              applyOrientation(menu.orientation);
                            }
                            toggleAutoPageTurn(menu.pageTurnOption);
+                           togglePacer(menu.pacerOption);
                            if (!result.isCancelled) {
                              onReaderMenuConfirm(static_cast<EpubReaderMenuActivity::MenuAction>(menu.action));
                            }
@@ -457,6 +458,18 @@ void EpubReaderActivity::loop() {
   }
 
   const auto touch = ReaderUtils::detectTouchPageTurn(renderer, mappedInput);
+
+  if (pacerActive) {
+    if (mappedInput.wasReleased(MappedInputManager::Button::Confirm) ||
+        mappedInput.wasReleased(MappedInputManager::Button::Back) ||
+        ReaderUtils::isTouchMenuGesture(renderer, mappedInput)) {
+      stopPacer();
+      requestUpdate();
+      return;
+    }
+    pacerTick();
+    if (!pacerActive) return;
+  }
 
   if (automaticPageTurnActive) {
     if (mappedInput.wasReleased(MappedInputManager::Button::Confirm) ||
@@ -992,6 +1005,168 @@ void EpubReaderActivity::toggleAutoPageTurn(const uint8_t selectedPageTurnOption
   }
 }
 
+void EpubReaderActivity::togglePacer(const uint8_t selectedPacerOption) {
+  // Index 0 is Off; must match pacerLabels in EpubReaderMenuActivity.
+  static constexpr uint16_t PACER_WPM[] = {0, 150, 200, 250, 300, 350, 400, 500, 600};
+  if (selectedPacerOption == 0 || selectedPacerOption >= std::size(PACER_WPM)) {
+    if (pacerActive) {
+      stopPacer();
+      requestUpdate();
+    }
+    return;
+  }
+
+  if (!pacerStripBuf) {
+    pacerStripBuf = makeUniqueNoThrow<uint8_t[]>(PACER_STRIP_BUF_BYTES);
+    if (!pacerStripBuf) {
+      LOG_ERR("ERS", "OOM: %d bytes for pacer strip buffer", PACER_STRIP_BUF_BYTES);
+      return;
+    }
+  }
+
+  pacerWpm = PACER_WPM[selectedPacerOption];
+  pacerActive = true;
+  automaticPageTurnActive = false;
+  pacerLineIdx = -1;
+  pacerNextAdvanceMs = millis() + PACER_MIN_DWELL_MS;
+  // Start from a scrubbed page (HALF refresh): differential activity elsewhere
+  // (e.g. the keyboard's rapid DU refreshes) parks charge that the pacer's
+  // windowed DU drives would otherwise expose as ghost images band by band.
+  pagesUntilFullRefresh = 1;
+  // Re-render the page so renderContents captures the line bands and draws the
+  // first mark as part of the normal page refresh.
+  requestUpdate();
+}
+
+void EpubReaderActivity::stopPacer() {
+  pacerActive = false;
+  pacerWpm = 0;
+  pacerLineIdx = -1;
+  pacerStripSavedBytes = 0;
+  pacerBands.clear();
+  pacerBands.shrink_to_fit();
+  pacerStripBuf.reset();
+}
+
+void EpubReaderActivity::capturePacerBands(const Page& page, const int marginLeft, const int marginTop) {
+  pacerBands.clear();
+  pacerStripSavedBytes = 0;
+
+  const int fontId = SETTINGS.getReaderFontId();
+  const int ascender = renderer.getFontAscenderSize(fontId);
+
+  size_t lineCount = 0;
+  for (const auto& el : page.elements) {
+    if (el->getTag() == TAG_PageLine) lineCount++;
+  }
+  pacerBands.reserve(lineCount);
+
+  for (const auto& el : page.elements) {
+    if (el->getTag() != TAG_PageLine) continue;
+    const auto& line = static_cast<const PageLine&>(*el);
+    const auto& block = line.getBlock();
+    if (!block || !block->valid() || block->wordCount() == 0) continue;
+
+    // Visual extents: words don't overlap, so the line's right edge is the end
+    // of the word that starts rightmost (handles RTL word order too).
+    const uint16_t n = block->wordCount();
+    int16_t minX = block->wordXpos(0);
+    uint16_t rightWord = 0;
+    for (uint16_t i = 1; i < n; i++) {
+      const int16_t wx = block->wordXpos(i);
+      if (wx < minX) minX = wx;
+      if (wx > block->wordXpos(rightWord)) rightWord = i;
+    }
+    const int left = line.xPos + marginLeft + minX;
+    const int right = line.xPos + marginLeft + block->wordXpos(rightWord) +
+                      renderer.getTextAdvanceX(fontId, block->wordText(rightWord), block->wordStyle(rightWord));
+    if (right <= left) continue;
+
+    PacerBand band;
+    band.x = static_cast<int16_t>(left);
+    // Sits 2px below the font's own underline decoration row (ascender + 2).
+    band.y = static_cast<int16_t>(line.yPos + marginTop + ascender + 4);
+    band.w = static_cast<uint16_t>(right - left);
+    band.words = n;
+    pacerBands.push_back(band);
+  }
+}
+
+void EpubReaderActivity::drawPacerMark(const size_t idx) {
+  if (idx >= pacerBands.size() || !pacerStripBuf) return;
+  const PacerBand& band = pacerBands[idx];
+  pacerStripSavedBytes = renderer.readFramebufferRegion(band.x, band.y, band.w, PACER_MARK_HEIGHT, pacerStripBuf.get(),
+                                                        PACER_STRIP_BUF_BYTES);
+  pacerSavedStrip = band;
+  renderer.fillRect(band.x, band.y, band.w, PACER_MARK_HEIGHT, true);
+}
+
+void EpubReaderActivity::restorePacerStrip() {
+  if (pacerStripSavedBytes == 0 || !pacerStripBuf) return;
+  renderer.writeFramebufferRegion(pacerSavedStrip.x, pacerSavedStrip.y, pacerSavedStrip.w, PACER_MARK_HEIGHT,
+                                  pacerStripBuf.get());
+  pacerStripSavedBytes = 0;
+}
+
+unsigned long EpubReaderActivity::pacerDwellMs(const size_t idx) const {
+  if (pacerWpm == 0 || idx >= pacerBands.size()) return PACER_MIN_DWELL_MS;
+  return std::max(PACER_MIN_DWELL_MS, pacerBands[idx].words * 60000UL / pacerWpm);
+}
+
+void EpubReaderActivity::pacerTick() {
+  if (!section) {
+    stopPacer();
+    requestUpdate();
+    return;
+  }
+
+  // A build or render holds the lock; retry shortly without losing the beat.
+  if (RenderLock::peek()) {
+    pacerNextAdvanceMs = millis() + 250;
+    return;
+  }
+
+  if (millis() < pacerNextAdvanceMs) return;
+
+  const size_t next = static_cast<size_t>(pacerLineIdx + 1);
+  if (next < pacerBands.size()) {
+    RenderLock lock;
+    if (!renderer.hasFrameBuffer()) {
+      pacerNextAdvanceMs = millis() + 250;
+      return;
+    }
+    // Union of the outgoing and incoming strips, refreshed as one partial
+    // window so the rest of the page is not driven at all.
+    const bool hadStrip = pacerStripSavedBytes > 0;
+    const PacerBand prev = pacerSavedStrip;
+    restorePacerStrip();
+    drawPacerMark(next);
+    const PacerBand& band = pacerBands[next];
+    int ux = band.x, uy = band.y;
+    int ur = band.x + band.w, ub = band.y + PACER_MARK_HEIGHT;
+    if (hadStrip) {
+      ux = std::min<int>(ux, prev.x);
+      uy = std::min<int>(uy, prev.y);
+      ur = std::max<int>(ur, prev.x + prev.w);
+      ub = std::max<int>(ub, prev.y + PACER_MARK_HEIGHT);
+    }
+    if (pacerWindowOk) {
+      renderer.displayWindow(ux, uy, ur - ux, ub - uy);
+    } else {
+      renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+    }
+    pacerLineIdx = static_cast<int>(next);
+    pacerNextAdvanceMs = millis() + pacerDwellMs(next);
+  } else {
+    // Past the last line: turn the page. renderContents recaptures the new
+    // page's bands and draws its first mark; the deadline here only guards
+    // against re-firing before that render lands (renderBook overwrites it).
+    pacerNextAdvanceMs = millis() + PACER_MIN_DWELL_MS;
+    pageTurn(true);
+    requestUpdate();
+  }
+}
+
 // Returns dwell seconds on the current page, or 0 when the dwell falls
 // outside the sane reading bounds.
 uint32_t EpubReaderActivity::boundedPageDwellSeconds() const {
@@ -1109,6 +1284,7 @@ void EpubReaderActivity::renderBook() {
     renderer.clearScreen();
     GUI.drawPopup(renderer, tr(STR_INDEX_FAILED));
     automaticPageTurnActive = false;
+    stopPacer();
   };
 
   if (currentSpineIndex < 0) currentSpineIndex = 0;
@@ -1327,6 +1503,7 @@ void EpubReaderActivity::renderBook() {
     renderStatusBar();
     renderer.displayBuffer();
     automaticPageTurnActive = false;
+    stopPacer();
     showPendingSyncSaveError();
     return;
   }
@@ -1337,6 +1514,7 @@ void EpubReaderActivity::renderBook() {
     renderStatusBar();
     renderer.displayBuffer();
     automaticPageTurnActive = false;
+    stopPacer();
     showPendingSyncSaveError();
     return;
   }
@@ -1348,6 +1526,7 @@ void EpubReaderActivity::renderBook() {
     if (!p) {
       LOG_ERR("ERS", "Failed to load page from SD - clearing section cache");
       automaticPageTurnActive = false;
+      stopPacer();
       const bool giveUp = ++pageLoadRetryCount > MAX_PAGE_LOAD_RETRIES;
       section->abandonBuild();
       section->clearCache();
@@ -1374,6 +1553,7 @@ void EpubReaderActivity::renderBook() {
     renderContents(std::move(p), orientedMarginTop, orientedMarginRight, orientedMarginBottom, orientedMarginLeft);
     LOG_DBG("ERS", "Rendered page in %dms", millis() - start);
     lastRenderCompleteMs = millis();
+    if (pacerActive) pacerNextAdvanceMs = millis() + pacerDwellMs(0);
   }
 
   if (currentSpineIndex != lastSavedSpineIndex || section->currentPage != lastSavedPage ||
@@ -1403,6 +1583,7 @@ void EpubReaderActivity::renderBook() {
 
 void EpubReaderActivity::onEndOfBookRendered() {
   automaticPageTurnActive = false;
+  stopPacer();
   if (pendingSyncSaveError) {
     pendingSyncSaveError = false;
     GUI.drawPopup(renderer, tr(STR_SAVE_PROGRESS_FAILED));
@@ -1483,7 +1664,11 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   const bool manualRefreshPending = forcedRefreshPending;
   forcedRefreshPending = false;
   const bool cleanImageBasePending = manualRefreshPending || pagesUntilFullRefresh <= 1;
-  const bool needsTextGrayscale = SETTINGS.textAntiAliasing;
+  // The pacer's windowed diffs need the panel's differential baseline to match
+  // the framebuffer exactly; an AA pass re-drives the page from absolute gray
+  // planes that don't include the pacer mark, so glass and baseline diverge and
+  // every windowed tick mis-drives its band. Render pure B/W while pacing.
+  const bool needsTextGrayscale = SETTINGS.textAntiAliasing && !pacerActive;
   const bool needsAnyGrayscale = needsTextGrayscale || pageHasImages;
   const bool tiledGrayscale = needsAnyGrayscale && renderer.supportsStripGrayscale();
   // Paper Mono only (no other panel combines): defer the B/W base activation so
@@ -1509,6 +1694,16 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
 
   page->render(renderer, fontId, orientedMarginLeft, orientedMarginTop);
   renderStatusBar();
+
+  if (pacerActive) {
+    // Capture bands and draw the first mark into the B/W base so it ships with
+    // the page refresh itself (no extra refresh for line one). The dwell clock
+    // for line one starts in renderBook once the page is actually displayed.
+    capturePacerBands(*page, orientedMarginLeft, orientedMarginTop);
+    pacerLineIdx = pacerBands.empty() ? -1 : 0;
+    if (pacerLineIdx == 0) drawPacerMark(0);
+    pacerWindowOk = !needsAnyGrayscale;
+  }
   const auto tBwRender = millis();
 
   if (pageHasImages) {

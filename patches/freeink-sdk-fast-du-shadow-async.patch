@@ -1,0 +1,415 @@
+diff --git a/libs/display/FreeInkDisplay/include/FreeInkDisplay.h b/libs/display/FreeInkDisplay/include/FreeInkDisplay.h
+index 3bf6b78..e99d9c0 100644
+--- a/libs/display/FreeInkDisplay/include/FreeInkDisplay.h
++++ b/libs/display/FreeInkDisplay/include/FreeInkDisplay.h
+@@ -148,6 +148,12 @@ class FreeInkDisplay {
+   // can skip overlap scaffolding (e.g. whole-plane grayscale buffers) when
+   // there is nothing to overlap.
+   bool supportsAsyncRefresh() const;
++  // True when displayBufferAsync() (the SHADOWED single-buffer path) genuinely
++  // defers. Unlike supportsAsyncRefresh(), inverted output qualifies: the
++  // shadow carries the panel-polarity displayed frame, so the live framebuffer
++  // stays logical and free to redraw. A pending polarity flip still forces one
++  // blocking settle, and a failed shadow allocation falls back to blocking.
++  bool supportsShadowAsync() const;
+ 
+   // ------------------------------------------------------------------------
+   // CrossPoint EInkDisplay compatibility surface.
+diff --git a/libs/display/FreeInkDisplay/src/FreeInkDisplay.cpp b/libs/display/FreeInkDisplay/src/FreeInkDisplay.cpp
+index 80bb4ec..07597fb 100644
+--- a/libs/display/FreeInkDisplay/src/FreeInkDisplay.cpp
++++ b/libs/display/FreeInkDisplay/src/FreeInkDisplay.cpp
+@@ -547,7 +547,11 @@ void FreeInkDisplay::syncPendingAsync() {
+   // and leave the controller mid-pipeline.
+   if (!_refreshPending) return;
+ #ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
+-  _driver->displayFinish(_bus, frameBuffer);
++  // A driver whose displayFinish re-reads the frame (UC8179 DTM1 baseline
++  // sync) must see what the panel actually displayed. Under the shadow
++  // contract the live framebuffer may already hold newer (and, when inverted,
++  // logical-polarity) content, so hand it the shadow snapshot instead.
++  _driver->displayFinish(_bus, _shadowValid && _asyncShadow != nullptr ? _asyncShadow : frameBuffer);
+ #else
+   _driver->displayFinish(_bus, frameBufferActive ? frameBufferActive : frameBuffer);
+ #endif
+@@ -558,6 +562,14 @@ bool FreeInkDisplay::supportsAsyncRefresh() const {
+   return !_inverted && !_inversionDirty && _driver != nullptr && _driver->supportsAsyncDisplay();
+ }
+ 
++bool FreeInkDisplay::supportsShadowAsync() const {
++#ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
++  return !_inversionDirty && _driver != nullptr && _driver->supportsAsyncDisplay() && _panelSel != PanelSel::X3;
++#else
++  return supportsAsyncRefresh();
++#endif
++}
++
+ bool FreeInkDisplay::refreshBusy() {
+   // Does NOT clear the pending state on completion: the driver's post-waveform
+   // work (X3 DTM1 sync) must run through displayFinish(). When this returns
+@@ -603,13 +615,25 @@ void FreeInkDisplay::displayBuffer(RefreshMode mode, bool turnOffScreen) {
+ void FreeInkDisplay::displayBufferAsync(RefreshMode mode) { displayAsyncImpl(mode, /*turnOffScreen=*/false); }
+ 
+ void FreeInkDisplay::displayAsyncImpl(RefreshMode mode, bool turnOffScreen, bool noShadow) {
+-  // Keeping the host framebuffer logical is the core inversion contract.
+-  // Deferred paths may re-read it after returning or allow the caller to draw
+-  // immediately, so inverted output takes the safe blocking path.
+-  if (_inverted || _inversionDirty) {
++  // A polarity flip needs a full blocking settle first. The noShadow contract
++  // leaves the framebuffer in the caller's hands during the waveform, so it
++  // cannot carry inverted output either (the buffer would have to stay in
++  // panel polarity until the refresh completes). The shadowed single-buffer
++  // path below handles _inverted itself: the panel-polarity snapshot lives in
++  // the shadow, and the live framebuffer returns to logical before this
++  // function returns.
++  if (_inversionDirty || (_inverted && noShadow)) {
++    displayBuffer(mode, turnOffScreen);
++    return;
++  }
++#ifndef EINK_DISPLAY_SINGLE_BUFFER_MODE
++  // The dual-buffer path diffs against the secondary buffer; inverted output
++  // there still takes the blocking invert-call-invert path.
++  if (_inverted) {
+     displayBuffer(mode, turnOffScreen);
+     return;
+   }
++#endif
+   // Blocking-fallback drivers finish the refresh inside displayAsync(); marking
+   // it pending would make the next BUSY sync spin an edge-detect timeout
+   // against an idle panel (X3TwoPhase: 1 s). Take the blocking path outright.
+@@ -646,10 +670,15 @@ void FreeInkDisplay::displayAsyncImpl(RefreshMode mode, bool turnOffScreen, bool
+   }
+   // First async update after boot or a blocking display: the controller's RED
+   // plane still holds the displayed frame (single-buffer prev = nullptr path);
+-  // from then on the shadow supplies the baseline on every update.
++  // from then on the shadow supplies the baseline on every update. Inverted
++  // output: the driver sees (and the shadow snapshots) panel polarity, and the
++  // live framebuffer is logical again before returning — displayStart() has
++  // pushed the frame to controller RAM by then, so the caller may redraw.
++  if (_inverted) invertBytes(frameBuffer, bufferSize);
+   _refreshPending =
+       _driver->displayStart(_bus, frameBuffer, _shadowValid ? _asyncShadow : nullptr, toInternal(mode), turnOffScreen);
+   memcpy(_asyncShadow, frameBuffer, bufferSize);
++  if (_inverted) invertBytes(frameBuffer, bufferSize);
+   _shadowValid = true;
+ #else
+   (void)noShadow;  // dual-buffer: the secondary buffer is the baseline; no shadow exists
+@@ -754,19 +783,29 @@ void FreeInkDisplay::displayWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t
+ #if defined(SSD1677_PROBE_DEBUG) && SSD1677_PROBE_DEBUG
+   Serial.printf("[EPD] displayWindow %u,%u %ux%u\n", x, y, w, h);
+ #endif
+-  if (_inverted || _inversionDirty) {
+-    // A window diff would need an inverted controller baseline for just the
+-    // requested region. A full refresh is simpler and keeps every driver
+-    // correct without a second framebuffer.
++  if (_inversionDirty) {
++    // A polarity flip needs a full settle before any differential window.
+     displayBuffer(FAST_REFRESH, turnOffScreen);
+     return;
+   }
+   syncPendingAsync();
++  // Inverted output uses the same invert-call-invert contract as the blocking
++  // path: the host framebuffer stays logical, the driver sees panel polarity.
+ #ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
++  if (_inverted) invertBytes(frameBuffer, bufferSize);
+   _driver->displayWindow(_bus, frameBuffer, nullptr, x, y, w, h, turnOffScreen);
++  if (_inverted) invertBytes(frameBuffer, bufferSize);
+   _shadowValid = false;
+ #else
++  if (_inverted) {
++    invertBytes(frameBuffer, bufferSize);
++    invertBytes(frameBufferActive, bufferSize);
++  }
+   _driver->displayWindow(_bus, frameBuffer, frameBufferActive, x, y, w, h, turnOffScreen);
++  if (_inverted) {
++    invertBytes(frameBuffer, bufferSize);
++    invertBytes(frameBufferActive, bufferSize);
++  }
+ #endif
+ }
+ 
+diff --git a/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.cpp b/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.cpp
+index 8aa788c..501a6ef 100644
+--- a/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.cpp
++++ b/libs/display/FreeInkDisplay/src/driver/Ssd1677Driver.cpp
+@@ -135,6 +135,18 @@ static const Ssd1677Config& ssd1677X4Config() {
+ }
+ #endif
+ 
++// X4 Pro with the fast-DU shortcut — OPT-IN via -DFREEINK_X4PRO_FAST_DU_SHORTCUT.
++// Same panel class as the X4 (GDEQ0426T82); the stock 0xFC sequence re-cycles
++// clock/analog on every refresh, which shows as a global dim-flash on frequent
++// small updates (keyboard, reading pacer). The 0x1C incremental DU path drives
++// only changed pixels (~80 ms). Same ghosting caveat as the X4 shortcut.
++#ifdef FREEINK_X4PRO_FAST_DU_SHORTCUT
++static const Ssd1677Config& ssd1677X4ProConfig() {
++  static const Ssd1677Config cfg = fastDuRefreshShortcut(ssd1677DefaultConfig());
++  return cfg;
++}
++#endif
++
+ Ssd1677Driver::Ssd1677Driver(const Ssd1677Config& cfg)
+     : _cfg(cfg),
+       _w(BoardConfig::ACTIVE.displayWidth),
+@@ -695,7 +707,11 @@ static const Ssd1677Config& ssd1677ActiveConfig() {
+     case BoardConfig::Board::Sticky: return ssd1677StickyConfig();
+     // X4 Pro runs on the stock X4/GDEQ0426T82 config — same controller and panel
+     // class, confirmed painting on hardware. No custom LUT or drive voltages needed.
++#ifdef FREEINK_X4PRO_FAST_DU_SHORTCUT
++    case BoardConfig::Board::XteinkX4Pro: return ssd1677X4ProConfig();
++#else
+     case BoardConfig::Board::XteinkX4Pro: return ssd1677DefaultConfig();
++#endif
+     // X4 layers the fast-DU shortcut on the default only when the build has
+     // opted in (see ssd1677X4Config); stock 0xFC parity otherwise.
+ #ifdef FREEINK_X4_FAST_DU_SHORTCUT
+diff --git a/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.cpp b/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.cpp
+index e39fb87..13581ae 100644
+--- a/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.cpp
++++ b/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.cpp
+@@ -260,6 +260,126 @@ void Uc8179Driver::streamPlaneXor(EpdBus& bus, uint8_t ramCmd, const uint8_t* lh
+   for (uint16_t y = _h; y < _tresH; y++) bus.data(row, wb);
+ }
+ 
++void Uc8179Driver::setPartialWindow(EpdBus& bus, uint16_t x, uint16_t gateY, uint16_t w, uint16_t h) {
++  // HRST/HRED snap to byte boundaries (HRED inclusive, |7); VRST/VRED are
++  // 10-bit gate numbers. PT_SCAN=1: gates outside the window are not scanned,
++  // so nothing outside the rect is driven (GxEPD2 reports 0x00/0x01 identical
++  // on this controller; 1 is the optically quiet choice).
++  const uint16_t xe = static_cast<uint16_t>((x + w - 1) | 0x0007);
++  const uint16_t ye = static_cast<uint16_t>(gateY + h - 1);
++  bus.cmd(CMD_PARTIAL_WINDOW);
++  bus.data(static_cast<uint8_t>(x >> 8));
++  bus.data(static_cast<uint8_t>(x & 0xF8));
++  bus.data(static_cast<uint8_t>(xe >> 8));
++  bus.data(static_cast<uint8_t>(xe & 0xFF));
++  bus.data(static_cast<uint8_t>(gateY >> 8));
++  bus.data(static_cast<uint8_t>(gateY & 0xFF));
++  bus.data(static_cast<uint8_t>(ye >> 8));
++  bus.data(static_cast<uint8_t>(ye & 0xFF));
++  bus.data(0x01);
++}
++
++void Uc8179Driver::writeWindowRows(EpdBus& bus, uint8_t ramCmd, const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w,
++                                   uint16_t h) {
++  // Gate order ascending = fb row descending (streamPlane's row reversal).
++  const uint16_t xb = x / 8;
++  const uint16_t wb = w / 8;
++  bus.cmd(ramCmd);
++  bus.beginTxn();
++  for (int row = static_cast<int>(y) + h - 1; row >= static_cast<int>(y); row--) {
++    bus.rawWriteBytes(fb + static_cast<uint32_t>(row) * _wb + xb, wb);
++  }
++  bus.endTxn();
++}
++
++void Uc8179Driver::displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, uint16_t x, uint16_t y,
++                                 uint16_t w, uint16_t h, bool turnOff) {
++  // Same demotion conditions as displayStart's fast path: without a valid
++  // differential baseline (or a pending post-AA transition) a window diff has
++  // nothing sound to diff against. Dark-background content is fine here: the
++  // OLD plane holds the true previous frame (displayFinish/window resync), so
++  // the standard diff only drives the changed pixels; the complement re-drive
++  // policy stays with full-frame fast refreshes.
++  if (fb == nullptr || _needFullClear || !_oldPlaneValid || _redriveAfterGray) {
++    display(bus, fb, prev, RefreshMode::Fast, turnOff);
++    return;
++  }
++  if (x >= _w || y >= _h || w == 0 || h == 0) return;
++  // Snap x/w outward to byte boundaries and clamp to the visible frame.
++  const uint16_t x0 = static_cast<uint16_t>(x & ~7u);
++  uint16_t x1 = static_cast<uint16_t>((x + w + 7u) & ~7u);
++  if (x1 > _w) x1 = _w;
++  x = x0;
++  w = static_cast<uint16_t>(x1 - x0);
++  if (y + h > _h) h = static_cast<uint16_t>(_h - y);
++
++  // fb rows [y, y+h) sit at gates [_h - y - h, _h - y) after row reversal; the
++  // padding gates (_h.._tresH) are never inside a window.
++  const uint16_t gateY = static_cast<uint16_t>(_h - y - h);
++
++  // Keep the cached AA base coherent with the framebuffer's window region.
++  if (_grayBase != nullptr && _grayBaseValid) {
++    for (uint16_t row = y; row < y + h; row++) {
++      memcpy(_grayBase + static_cast<uint32_t>(row) * _wb + x / 8, fb + static_cast<uint32_t>(row) * _wb + x / 8,
++             w / 8);
++    }
++  }
++
++  bus.cmd(CMD_PARTIAL_IN);
++  setPartialWindow(bus, x, gateY, w, h);
++  writeWindowRows(bus, CMD_DTM2, fb, x, y, w, h);
++
++  // Refresh setup: identical to displayStart's fast path.
++  bus.cmd(CMD_VCOM_DATA_INTERVAL);
++  bus.data(_cfg.cdiActive);
++  bus.data(CDI_INTERVAL);
++  bus.cmd(CMD_CCSET);
++  bus.data(_cfg.ccset);
++  bus.cmd(CMD_TSSET);
++  bus.data(_cfg.tssetFast);
++  bus.cmd(CMD_PANEL_SETTING);
++  bus.data(static_cast<uint8_t>(_cfg.psr0 & 0xDF));
++  bus.data(_cfg.psr1);
++  bus.cmd(CMD_PFS);
++  bus.data(_cfg.pfs);
++  bus.cmd(CMD_GATE_SCAN);
++  bus.data(_cfg.gateScan);
++
++  if (!_isScreenOn) {
++    bus.cmd(CMD_POWER_ON);
++    bus.waitBusy(" 8179_PON");
++    _isScreenOn = true;
++  }
++
++  bus.cmd(CMD_DISPLAY_REFRESH);
++  {
++    const int8_t busyPin = bus.pins().busy;
++    const unsigned long t0 = millis();
++    while (digitalRead(busyPin) == HIGH && millis() - t0 < 50) delay(1);
++  }
++  bus.waitRefreshComplete(" 8179_DRFW");
++
++  // OLD-plane sync for the window, so the next diff (windowed or full) has the
++  // just-displayed content as its baseline. The rest of the plane is untouched
++  // and still valid from the last full sync.
++  writeWindowRows(bus, CMD_DTM1, fb, x, y, w, h);
++  bus.cmd(CMD_PARTIAL_OUT);
++  // PTL persists across PTIN sessions and the stock fast path enters PTIN
++  // without rewriting it — restore the full frame or later whole-panel partial
++  // refreshes stay clipped to this window.
++  setPartialWindow(bus, 0, 0, _w, _tresH);
++
++  bus.cmd(CMD_VCOM_DATA_INTERVAL);
++  bus.data(_cfg.cdiIdle);
++  bus.data(CDI_INTERVAL);
++
++  if (turnOff && _isScreenOn) {
++    bus.cmd(CMD_POWER_OFF);
++    bus.waitBusy(" 8179_POF");
++    _isScreenOn = false;
++  }
++}
++
+ bool Uc8179Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) {
+   (void)prev;
+   _bwPlanesSynced = false;
+@@ -295,17 +415,23 @@ bool Uc8179Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t* p
+   // NEW plane (0x13) = new frame.
+   streamPlane(bus, CMD_DTM2, fb);
+   if (!fast) {
+-    if (scrub) {
++    if (scrub && !_darkBackground) {
+       // Charge scrub: target white is driven through BW and target black through
+       // WB. No WW/BB pixel is allowed to idle with charge from an older AA page.
+       streamPlane(bus, CMD_DTM1, fb, /*invert=*/true);
+     } else {
+-      // Full/forced-first flash retains the known absolute-from-white behavior.
+-      uint8_t whiteRow[128];
+-      const uint16_t wb = _wb <= sizeof(whiteRow) ? _wb : sizeof(whiteRow);
+-      memset(whiteRow, 0xFF, wb);
++      // Full/forced-first flash drives absolute-from-OLD; the GC waveform shows
++      // the OLD state before settling on the target. OLD = white for normal
++      // content. For dark-background (night mode) content OLD = black, so the
++      // flash phase is a dark dip instead of lighting the whole panel white.
++      // Dark scrubs use the same black seed: the complement seed's WB
++      // background cells would white out the screen, while black keeps the
++      // field in actively driven KK cells and runs text through KW.
++      uint8_t seedRow[128];
++      const uint16_t wb = _wb <= sizeof(seedRow) ? _wb : sizeof(seedRow);
++      memset(seedRow, _darkBackground ? 0x00 : 0xFF, wb);
+       bus.cmd(CMD_DTM1);
+-      for (uint16_t y = 0; y < _tresH; y++) bus.data(whiteRow, wb);
++      for (uint16_t y = 0; y < _tresH; y++) bus.data(seedRow, wb);
+     }
+   } else if (_darkBackground) {
+     // Inverted content uses the target complement even with DU so unchanged dark
+diff --git a/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.h b/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.h
+index 5bb3ccf..03b1067 100644
+--- a/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.h
++++ b/libs/display/FreeInkDisplay/src/driver/Uc8179Driver.h
+@@ -68,6 +68,13 @@ class Uc8179Driver : public PanelDriver {
+   void deepSleep(EpdBus& bus) override;
+ 
+   void display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) override;
++  // True PTL (0x90) partial window: loads and refreshes only the given rect, so
++  // pixels outside it are not driven at all (no whole-panel DU shimmer). Falls
++  // back to a full Fast refresh whenever the differential baseline is unusable.
++  // x/w are snapped outward to byte (8-pixel) boundaries; coordinates are
++  // framebuffer coordinates (the same space display() streams from).
++  void displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, uint16_t x, uint16_t y, uint16_t w,
++                     uint16_t h, bool turnOff) override;
+   bool displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) override;
+   void displayFinish(EpdBus& bus, const uint8_t* fb) override;
+   bool supportsAsyncDisplay() const override { return true; }
+@@ -100,6 +107,12 @@ class Uc8179Driver : public PanelDriver {
+   // Stream lhs XOR rhs with the same orientation and white gate padding. Used
+   // to translate CrossPoint's MSB transition mask into stock absolute plane1.
+   void streamPlaneXor(EpdBus& bus, uint8_t ramCmd, const uint8_t* lhs, const uint8_t* rhs);
++  // PTL (0x90) window registers. Gate coordinates: streamPlane reverses rows,
++  // so fb rows [y, y+h) sit at gates [_h - y - h, _h - y).
++  void setPartialWindow(EpdBus& bus, uint16_t x, uint16_t gateY, uint16_t w, uint16_t h);
++  // Stream the window's fb rows into a RAM plane, in gate order (descending fb
++  // row). Must run inside PTIN with the matching PTL window set.
++  void writeWindowRows(EpdBus& bus, uint8_t ramCmd, const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w, uint16_t h);
+   // Run the vendor XTF_PRE_BW_MID transition with the previous B/W base in
+   // DTM1 and the new base in DTM2. It replaces the ordinary B/W activation and
+   // leaves analog power on for the AA pass that follows.
+diff --git a/libs/ui/FreeInkUI/src/FreeInkUI.cpp b/libs/ui/FreeInkUI/src/FreeInkUI.cpp
+index 0df5626..9d5a260 100644
+--- a/libs/ui/FreeInkUI/src/FreeInkUI.cpp
++++ b/libs/ui/FreeInkUI/src/FreeInkUI.cpp
+@@ -138,30 +138,33 @@ static const KeyboardKey NUM_SHIFT_ROW[] = {KA("!", "!", '!', "1"), KA("@", "@",
+                                             KA("&", "&", '&', "7"), KA("*", "*", '*', "8"), KA("(", "(", '(', "9"),
+                                             KA(")", ")", ')', "0")};
+ 
+-static const KeyboardKey EN_ROW1[] = {K("q", "q", 'q'), K("w", "w", 'w'), K("e", "e", 'e'), K("r", "r", 'r'),
+-                                      K("t", "t", 't'), K("y", "y", 'y'), K("u", "u", 'u'), K("i", "i", 'i'),
+-                                      K("o", "o", 'o'), K("p", "p", 'p')};
+-static const KeyboardKey EN_ROW2[] = {K("a", "a", 'a'), K("s", "s", 's'), K("d", "d", 'd'), K("f", "f", 'f'),
+-                                      K("g", "g", 'g'), K("h", "h", 'h'), K("j", "j", 'j'), K("k", "k", 'k'),
+-                                      K("l", "l", 'l')};
+-static const KeyboardKey EN_ROW3[] = {KS("Shift", KeyKind::Shift, QWERTY_KEY_SHIFT, 2), K("z", "z", 'z'),
+-                                      K("x", "x", 'x'), K("c", "c", 'c'), K("v", "v", 'v'), K("b", "b", 'b'),
+-                                      K("n", "n", 'n'), K("m", "m", 'm'),
+-                                      KS("Del", KeyKind::Delete, QWERTY_KEY_BACKSPACE, 2)};
++// Letter rows use 2-unit keys so the home row's stagger inset (insetUnits=1)
++// is half a key, not a full key. All three letter rows then resolve to the
++// same per-key pixel width; Shift/Del at 3 units are 1.5 letter keys.
++static const KeyboardKey EN_ROW1[] = {K2("q", "q", 'q'), K2("w", "w", 'w'), K2("e", "e", 'e'), K2("r", "r", 'r'),
++                                      K2("t", "t", 't'), K2("y", "y", 'y'), K2("u", "u", 'u'), K2("i", "i", 'i'),
++                                      K2("o", "o", 'o'), K2("p", "p", 'p')};
++static const KeyboardKey EN_ROW2[] = {K2("a", "a", 'a'), K2("s", "s", 's'), K2("d", "d", 'd'), K2("f", "f", 'f'),
++                                      K2("g", "g", 'g'), K2("h", "h", 'h'), K2("j", "j", 'j'), K2("k", "k", 'k'),
++                                      K2("l", "l", 'l')};
++static const KeyboardKey EN_ROW3[] = {KS("Shift", KeyKind::Shift, QWERTY_KEY_SHIFT, 3), K2("z", "z", 'z'),
++                                      K2("x", "x", 'x'), K2("c", "c", 'c'), K2("v", "v", 'v'), K2("b", "b", 'b'),
++                                      K2("n", "n", 'n'), K2("m", "m", 'm'),
++                                      KS("Del", KeyKind::Delete, QWERTY_KEY_BACKSPACE, 3)};
+ static const KeyboardKey EN_ROW4[] = {KS("?123", KeyKind::Mode, QWERTY_KEY_MODE, 2),
+                                       KS("Space", KeyKind::Space, QWERTY_KEY_SPACE, 6),
+                                       KS("OK", KeyKind::Ok, QWERTY_KEY_ENTER, 2)};
+ 
+-static const KeyboardKey EN_SHIFT_ROW1[] = {K("Q", "Q", 'Q'), K("W", "W", 'W'), K("E", "E", 'E'), K("R", "R", 'R'),
+-                                            K("T", "T", 'T'), K("Y", "Y", 'Y'), K("U", "U", 'U'), K("I", "I", 'I'),
+-                                            K("O", "O", 'O'), K("P", "P", 'P')};
+-static const KeyboardKey EN_SHIFT_ROW2[] = {K("A", "A", 'A'), K("S", "S", 'S'), K("D", "D", 'D'), K("F", "F", 'F'),
+-                                            K("G", "G", 'G'), K("H", "H", 'H'), K("J", "J", 'J'), K("K", "K", 'K'),
+-                                            K("L", "L", 'L')};
+-static const KeyboardKey EN_SHIFT_ROW3[] = {KS("Shift", KeyKind::Shift, QWERTY_KEY_SHIFT, 2), K("Z", "Z", 'Z'),
+-                                            K("X", "X", 'X'), K("C", "C", 'C'), K("V", "V", 'V'), K("B", "B", 'B'),
+-                                            K("N", "N", 'N'), K("M", "M", 'M'),
+-                                            KS("Del", KeyKind::Delete, QWERTY_KEY_BACKSPACE, 2)};
++static const KeyboardKey EN_SHIFT_ROW1[] = {K2("Q", "Q", 'Q'), K2("W", "W", 'W'), K2("E", "E", 'E'), K2("R", "R", 'R'),
++                                            K2("T", "T", 'T'), K2("Y", "Y", 'Y'), K2("U", "U", 'U'), K2("I", "I", 'I'),
++                                            K2("O", "O", 'O'), K2("P", "P", 'P')};
++static const KeyboardKey EN_SHIFT_ROW2[] = {K2("A", "A", 'A'), K2("S", "S", 'S'), K2("D", "D", 'D'), K2("F", "F", 'F'),
++                                            K2("G", "G", 'G'), K2("H", "H", 'H'), K2("J", "J", 'J'), K2("K", "K", 'K'),
++                                            K2("L", "L", 'L')};
++static const KeyboardKey EN_SHIFT_ROW3[] = {KS("Shift", KeyKind::Shift, QWERTY_KEY_SHIFT, 3), K2("Z", "Z", 'Z'),
++                                            K2("X", "X", 'X'), K2("C", "C", 'C'), K2("V", "V", 'V'), K2("B", "B", 'B'),
++                                            K2("N", "N", 'N'), K2("M", "M", 'M'),
++                                            KS("Del", KeyKind::Delete, QWERTY_KEY_BACKSPACE, 3)};
+ 
+ static const KeyboardKey SYMBOL_ROW1[] = {K("1", "1", '1'), K("2", "2", '2'), K("3", "3", '3'), K("4", "4", '4'),
+                                           K("5", "5", '5'), K("6", "6", '6'), K("7", "7", '7'), K("8", "8", '8'),

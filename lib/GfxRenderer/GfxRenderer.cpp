@@ -1629,6 +1629,16 @@ void GfxRenderer::displayBufferAsync(const HalDisplay::RefreshMode refreshMode) 
 
 void GfxRenderer::waitRefreshComplete() const { display.waitRefreshComplete(); }
 
+bool GfxRenderer::refreshBusy() const { return display.refreshBusy(); }
+
+bool GfxRenderer::supportsShadowAsync() const { return !fadingFix && display.supportsShadowAsync(); }
+
+void GfxRenderer::displayWindow(const int x, const int y, const int w, const int h) const {
+  const AlignedMemRect mem = screenRectToAlignedMemRect(orientation, x, y, w, h, panelWidth, panelHeight);
+  if (!mem.valid) return;
+  display.displayWindow(mem.x, mem.y, mem.w, mem.h);
+}
+
 bool GfxRenderer::supportsAsyncRefresh() const { return !fadingFix && display.supportsAsyncRefresh(); }
 
 size_t GfxRenderer::readFramebufferRegion(int x, int y, int w, int h, uint8_t* dst, size_t dstCapacity) const {

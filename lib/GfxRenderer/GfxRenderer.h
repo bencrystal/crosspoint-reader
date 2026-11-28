@@ -179,12 +179,19 @@ class GfxRenderer {
   // support. See HalDisplay::displayBufferAsync for the baseline contract.
   void displayBufferAsync(HalDisplay::RefreshMode refreshMode = HalDisplay::FAST_REFRESH) const;
   void waitRefreshComplete() const;
+  // True while an async refresh is still running on the panel.
+  bool refreshBusy() const;
+  // True when displayBufferAsync() genuinely defers (inverted output included).
+  bool supportsShadowAsync() const;
   // True when displayBufferAsync() genuinely overlaps: panel defers and
   // fadingFix isn't forcing the blocking path. Callers can skip overlap
   // scaffolding (e.g. whole-plane grayscale buffers) when false.
   bool supportsAsyncRefresh() const;
-  // EXPERIMENTAL: Windowed update - display only a rectangular region
-  // void displayWindow(int x, int y, int width, int height) const;
+  // Windowed update: refresh only the given logical-coordinate rect. Rotated
+  // and byte-aligned internally; pixels outside the rect are not driven, so no
+  // whole-panel partial shimmer (drivers without a window path fall back to a
+  // full FAST refresh).
+  void displayWindow(int x, int y, int width, int height) const;
   void invertScreen() const;
   void clearScreen(uint8_t color = 0xFF) const;
   void getOrientedViewableTRBL(int* outTop, int* outRight, int* outBottom, int* outLeft) const;
